@@ -1,267 +1,996 @@
+mkdir -p ~/DLSAutoBot && cd ~/DLSAutoBot
+mkdir -p app/src/main/java/com/dlsautobot app/src/main/res/xml app/src/main/res/values app/src/main/assets .github/workflows train
 
-name: DLS AutoBot 5.0
+cat > settings.gradle.kts <<'EOF'
+pluginManagement {
+    repositories { google(); mavenCentral(); gradlePluginPortal() }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories { google(); mavenCentral() }
+}
+rootProject.name = "DLSAutoBot"
+include(":app")
+EOF
 
+cat > build.gradle.kts <<'EOF'
+plugins {
+    id("com.android.application") version "8.5.2" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+EOF
+
+cat > gradle.properties <<'EOF'
+org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+android.nonTransitiveRClass=true
+kotlin.code.style=official
+EOF
+
+cat > .gitignore <<'EOF'
+build/
+.gradle/
+local.properties
+.idea/
+runs/
+dataset/
+*.mp4
+EOF
+
+touch app/src/main/assets/.gitkeep
+
+cat > app/build.gradle.kts <<'EOF'
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.dlsautobot"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.dlsautobot"
+        minSdk = 30
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+    }
+    buildTypes {
+        release { isMinifyEnabled = false }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+    androidResources { noCompress += "tflite" }
+}
+
+dependencies {
+    implementation("org.tensorflow:tensorflow-lite:2.16.1")
+}
+EOF
+
+cat > app/src/main/AndroidManifest.xml <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application
+        android:allowBackup="false"
+        android:label="@string/app_name"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:screenOrientation="sensorLandscape">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".CaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
+        <service
+            android:name=".AutoTapService"
+            android:exported="true"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_config" />
+        </service>
+    </application>
+</manifest>
+EOF
+
+cat > app/src/main/res/xml/accessibility_config.xml <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:canPerformGestures="true"
+    android:description="@string/a11y_desc" />
+EOF
+
+cat > app/src/main/res/values/strings.xml <<'EOF'
+<resources>
+    <string name="app_name">DLS AutoBot</string>
+    <string name="a11y_desc">Permite ejecutar toques opcionales (joystick y botón de disparo) cuando activás la automatización.</string>
+</resources>
+EOF
+
+cat > app/src/main/java/com/dlsautobot/Model.kt <<'EOF'
+package com.dlsautobot
+
+import android.content.Context
+import android.graphics.PointF
+import android.graphics.RectF
+
+object Cls {
+    const val BALL = 0
+    const val OWN = 1
+    const val RIVAL = 2
+    const val GK = 3
+    const val REF = 4
+    const val GOAL = 5
+}
+
+data class Det(val cls: Int, val score: Float, val box: RectF, var id: Int = -1) {
+    val cx: Float get() = box.centerX()
+    val cy: Float get() = box.centerY()
+}
+
+data class Aim(val from: PointF, val target: PointF, val shoot: Boolean, val score: Float)
+
+object Config {
+    @Volatile var fps = 6
+    @Volatile var conf = 0.35f
+    @Volatile var boxes = true
+    @Volatile var auto = false          // nunca se persiste: siempre arranca apagada
+
+    // Posición de controles (fracción de pantalla horizontal). Calibrar según tu layout.
+    var joyX = 0.158f
+    var joyY = 0.694f
+    var joyR = 0.07f
+    var btnX = 0.92f
+    var btnY = 0.817f
+
+    fun load(c: Context) {
+        val s = c.getSharedPreferences("cfg", 0)
+        fps = s.getInt("fps", 6)
+        conf = s.getFloat("conf", 0.35f)
+        boxes = s.getBoolean("boxes", true)
+    }
+
+    fun save(c: Context) {
+        c.getSharedPreferences("cfg", 0).edit()
+            .putInt("fps", fps).putFloat("conf", conf).putBoolean("boxes", boxes).apply()
+    }
+}
+
+object State {
+    @Volatile var running = false
+    @Volatile var modelLoaded = false
+    @Volatile var inferMs = 0L
+    @Volatile var fpsReal = 0f
+    @Volatile var ball = false
+    @Volatile var goal = false
+    @Volatile var own = 0
+    @Volatile var rival = 0
+    @Volatile var shoot = false
+    @Volatile var lastAction = "-"
+    @Volatile var error = ""
+}
+EOF
+
+cat > app/src/main/java/com/dlsautobot/Detector.kt <<'EOF'
+package com.dlsautobot
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import org.tensorflow.lite.Interpreter
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.channels.FileChannel
+
+/** Detector YOLO (TFLite float32). Espera assets/dls_detector.tflite exportado con Ultralytics. */
+class Detector(ctx: Context) {
+    private var interp: Interpreter? = null
+    private var inW = 640
+    private var inH = 640
+    private var nOut = 0
+    private var nAttr = 0
+    private var transposed = false
+    private var inBuf: ByteBuffer? = null
+    private var px = IntArray(0)
+    private var lb: Bitmap? = null
+    private var lbCanvas: Canvas? = null
+    private lateinit var out: Array<Array<FloatArray>>
+    private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+    val loaded: Boolean get() = interp != null
+
+    init {
+        try {
+            val fd = ctx.assets.openFd("dls_detector.tflite")
+            val map = FileInputStream(fd.fileDescriptor).channel
+                .map(FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.declaredLength)
+            val ip = Interpreter(map, Interpreter.Options().setNumThreads(4))
+            val s = ip.getInputTensor(0).shape()
+            inH = s[1]; inW = s[2]
+            val o = ip.getOutputTensor(0).shape()
+            transposed = o[1] > o[2]
+            if (transposed) { nOut = o[1]; nAttr = o[2] } else { nAttr = o[1]; nOut = o[2] }
+            out = Array(1) { Array(o[1]) { FloatArray(o[2]) } }
+            inBuf = ByteBuffer.allocateDirect(4 * inW * inH * 3).order(ByteOrder.nativeOrder())
+            px = IntArray(inW * inH)
+            lb = Bitmap.createBitmap(inW, inH, Bitmap.Config.ARGB_8888)
+            lbCanvas = Canvas(lb!!)
+            interp = ip
+        } catch (e: Exception) {
+            State.error = "Modelo: ${e.message}"
+            interp = null
+        }
+    }
+
+    private fun v(a: Int, i: Int): Float = if (!transposed) out[0][a][i] else out[0][i][a]
+
+    fun detect(src: Bitmap, minConf: Float): List<Det> {
+        val ip = interp ?: return emptyList()
+        val buf = inBuf!!
+        val l = lb!!
+        val c = lbCanvas!!
+        val sc = minOf(inW.toFloat() / src.width, inH.toFloat() / src.height)
+        val nw = src.width * sc
+        val nh = src.height * sc
+        val padX = (inW - nw) / 2f
+        val padY = (inH - nh) / 2f
+        c.drawColor(Color.rgb(114, 114, 114))
+        c.drawBitmap(src, null, RectF(padX, padY, padX + nw, padY + nh), paint)
+        l.getPixels(px, 0, inW, 0, 0, inW, inH)
+        buf.rewind()
+        for (p in px) {
+            buf.putFloat(((p shr 16) and 255) / 255f)
+            buf.putFloat(((p shr 8) and 255) / 255f)
+            buf.putFloat((p and 255) / 255f)
+        }
+        buf.rewind()
+        ip.run(buf, out)
+
+        val nc = nAttr - 4
+        val cands = ArrayList<Det>()
+        for (i in 0 until nOut) {
+            var best = -1
+            var bs = minConf
+            for (k in 0 until nc) {
+                val s = v(4 + k, i)
+                if (s > bs) { bs = s; best = k }
+            }
+            if (best < 0 || best > Cls.GOAL) continue
+            var cx = v(0, i); var cy = v(1, i); var w = v(2, i); var h = v(3, i)
+            if (w <= 1.5f && h <= 1.5f) { cx *= inW; cy *= inH; w *= inW; h *= inH }
+            val x1 = (cx - w / 2 - padX) / sc
+            val y1 = (cy - h / 2 - padY) / sc
+            val x2 = (cx + w / 2 - padX) / sc
+            val y2 = (cy + h / 2 - padY) / sc
+            cands.add(Det(best, bs, RectF(x1, y1, x2, y2)))
+        }
+        return nms(cands)
+    }
+
+    private fun iou(a: RectF, b: RectF): Float {
+        val iw = minOf(a.right, b.right) - maxOf(a.left, b.left)
+        val ih = minOf(a.bottom, b.bottom) - maxOf(a.top, b.top)
+        if (iw <= 0 || ih <= 0) return 0f
+        val inter = iw * ih
+        return inter / (a.width() * a.height() + b.width() * b.height() - inter)
+    }
+
+    private fun nms(d: List<Det>): List<Det> {
+        val res = ArrayList<Det>()
+        for (c in 0..Cls.GOAL) {
+            val l = d.filter { it.cls == c }.sortedByDescending { it.score }
+            val keep = ArrayList<Det>()
+            for (x in l) if (keep.none { iou(it.box, x.box) > 0.45f }) keep.add(x)
+            res.addAll(keep)
+        }
+        return res
+    }
+
+    fun close() {
+        interp?.close()
+        interp = null
+    }
+}
+EOF
+
+cat > app/src/main/java/com/dlsautobot/Tracker.kt <<'EOF'
+package com.dlsautobot
+
+import android.graphics.RectF
+import kotlin.math.hypot
+
+/** Seguimiento por clase con predicción de velocidad. La pelota se mantiene unos fotogramas si se pierde. */
+class Tracker {
+    private class T(
+        val id: Int, val cls: Int, var box: RectF,
+        var vx: Float = 0f, var vy: Float = 0f, var miss: Int = 0
+    )
+
+    private val tracks = ArrayList<T>()
+    private var nextId = 1
+
+    fun update(dets: List<Det>): List<Det> {
+        val used = BooleanArray(dets.size)
+        for (t in tracks) {
+            val px = t.box.centerX() + t.vx
+            val py = t.box.centerY() + t.vy
+            var bi = -1
+            var bd = if (t.cls == Cls.BALL) 160f else 120f
+            for (i in dets.indices) {
+                if (used[i] || dets[i].cls != t.cls) continue
+                val d = hypot(dets[i].cx - px, dets[i].cy - py)
+                if (d < bd) { bd = d; bi = i }
+            }
+            if (bi >= 0) {
+                used[bi] = true
+                val b = dets[bi].box
+                t.vx = 0.6f * t.vx + 0.4f * (b.centerX() - t.box.centerX())
+                t.vy = 0.6f * t.vy + 0.4f * (b.centerY() - t.box.centerY())
+                t.box = RectF(b)
+                t.miss = 0
+                dets[bi].id = t.id
+            } else {
+                t.miss++
+                t.box.offset(t.vx, t.vy)
+                t.vx *= 0.9f
+                t.vy *= 0.9f
+            }
+        }
+        for (i in dets.indices) {
+            if (!used[i]) {
+                val t = T(nextId++, dets[i].cls, RectF(dets[i].box))
+                tracks.add(t)
+                dets[i].id = t.id
+            }
+        }
+        tracks.removeAll { it.miss > (if (it.cls == Cls.BALL) 12 else 6) }
+        val res = ArrayList<Det>(dets)
+        for (t in tracks) {
+            if (t.cls == Cls.BALL && t.miss > 0) res.add(Det(Cls.BALL, 0.2f, RectF(t.box), t.id))
+        }
+        return res
+    }
+}
+EOF
+
+cat > app/src/main/java/com/dlsautobot/SmartAim.kt <<'EOF'
+package com.dlsautobot
+
+import android.graphics.PointF
+import kotlin.math.hypot
+
+object SmartAim {
+    private fun distToSeg(px: Float, py: Float, ax: Float, ay: Float, bx: Float, by: Float): Float {
+        val dx = bx - ax
+        val dy = by - ay
+        val l2 = dx * dx + dy * dy
+        val t = if (l2 == 0f) 0f else (((px - ax) * dx + (py - ay) * dy) / l2).coerceIn(0f, 1f)
+        return hypot(px - (ax + t * dx), py - (ay + t * dy))
+    }
+
+    /** Elige el punto del arco más alejado del portero y de la línea de rivales. */
+    fun compute(d: List<Det>, w: Int, h: Int): Aim? {
+        val ball = d.filter { it.cls == Cls.BALL }.maxByOrNull { it.score } ?: return null
+        val goal = d.filter { it.cls == Cls.GOAL }.maxByOrNull { it.score } ?: return null
+        val gk = d.filter { it.cls == Cls.GK }.minByOrNull { hypot(it.cx - goal.cx, it.cy - goal.cy) }
+        val rivals = d.filter { it.cls == Cls.RIVAL }
+        val g = goal.box
+        val cands = listOf(0.15f, 0.3f, 0.7f, 0.85f).map {
+            PointF(g.left + g.width() * it, g.top + g.height() * 0.55f)
+        }
+        var best: PointF? = null
+        var bs = -1f
+        for (p in cands) {
+            var clear = 1e9f
+            if (gk != null) clear = minOf(clear, hypot(p.x - gk.cx, p.y - gk.cy))
+            for (r in rivals) clear = minOf(clear, distToSeg(r.cx, r.cy, ball.cx, ball.cy, p.x, p.y) * 1.5f)
+            if (clear > bs) { bs = clear; best = p }
+        }
+        val b = best ?: return null
+        val dist = hypot(b.x - ball.cx, b.y - ball.cy)
+        val gap = bs / maxOf(g.width(), 1f)
+        val shoot = ball.score >= 0.3f && goal.score >= 0.4f && dist < w * 0.45f && gap > 0.35f
+        return Aim(PointF(ball.cx, ball.cy), b, shoot, minOf(1f, gap))
+    }
+}
+EOF
+
+cat > app/src/main/java/com/dlsautobot/OverlayView.kt <<'EOF'
+package com.dlsautobot
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.view.View
+
+class OverlayView(c: Context) : View(c) {
+    @Volatile var dets: List<Det> = emptyList()
+    @Volatile var aim: Aim? = null
+    @Volatile var fw = 1
+    @Volatile var fh = 1
+
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val colors = intArrayOf(
+        Color.YELLOW, Color.CYAN, Color.RED, Color.GREEN, Color.LTGRAY, Color.MAGENTA
+    )
+
+    override fun onDraw(cv: Canvas) {
+        val sx = width.toFloat() / fw
+        val sy = height.toFloat() / fh
+        p.style = Paint.Style.STROKE
+        p.strokeWidth = 3f
+        if (Config.boxes) {
+            for (d in dets) {
+                p.color = colors[d.cls.coerceIn(0, 5)]
+                cv.drawRect(d.box.left * sx, d.box.top * sy, d.box.right * sx, d.box.bottom * sy, p)
+            }
+        }
+        val a = aim ?: return
+        p.color = if (a.shoot) Color.GREEN else Color.YELLOW
+        p.strokeWidth = 5f
+        val x1 = a.from.x * sx; val y1 = a.from.y * sy
+        val x2 = a.target.x * sx; val y2 = a.target.y * sy
+        cv.drawLine(x1, y1, x2, y2, p)
+        cv.drawCircle(x2, y2, 20f, p)
+        cv.drawLine(x2 - 30, y2, x2 + 30, y2, p)
+        cv.drawLine(x2, y2 - 30, x2, y2 + 30, p)
+        p.style = Paint.Style.FILL
+        p.textSize = 30f
+        cv.drawText(if (a.shoot) "DISPARAR" else "ESPERAR", x2 + 28, y2 - 28, p)
+    }
+}
+EOF
+
+cat > app/src/main/java/com/dlsautobot/AutoTapService.kt <<'EOF'
+package com.dlsautobot
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.Intent
+import android.graphics.Path
+import android.view.accessibility.AccessibilityEvent
+
+class AutoTapService : AccessibilityService() {
+    companion object {
+        @Volatile var instance: AutoTapService? = null
+    }
+
+    override fun onServiceConnected() { instance = this }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        instance = null
+        return super.onUnbind(intent)
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onInterrupt() {}
+
+    /** Mantiene el joystick hacia (dx,dy) y toca el botón de disparo a mitad del gesto. */
+    fun shoot(dx: Float, dy: Float) {
+        val m = resources.displayMetrics
+        val w = maxOf(m.widthPixels, m.heightPixels).toFloat()
+        val h = minOf(m.widthPixels, m.heightPixels).toFloat()
+        val jx = Config.joyX * w
+        val jy = Config.joyY * h
+        val r = Config.joyR * w
+        val joy = Path().apply { moveTo(jx, jy); lineTo(jx + dx * r, jy + dy * r) }
+        val tap = Path().apply { moveTo(Config.btnX * w, Config.btnY * h) }
+        val g = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(joy, 0, 350))
+            .addStroke(GestureDescription.StrokeDescription(tap, 150, 60))
+            .build()
+        dispatchGesture(g, null, null)
+    }
+}
+EOF
+
+cat > app/src/main/java/com/dlsautobot/CaptureService.kt <<'EOF'
+package com.dlsautobot
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.drawable.Icon
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.Image
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.SystemClock
+import android.view.WindowManager
+import kotlin.math.hypot
+
+class CaptureService : Service() {
+    companion object {
+        const val ACTION_AUTO_OFF = "com.dlsautobot.AUTO_OFF"
+        const val ACTION_STOP = "com.dlsautobot.STOP"
+    }
+
+    private var projection: MediaProjection? = null
+    private var vd: VirtualDisplay? = null
+    private var reader: ImageReader? = null
+    private var thread: HandlerThread? = null
+    private var overlay: OverlayView? = null
+    private var wm: WindowManager? = null
+    private var detector: Detector? = null
+    private val tracker = Tracker()
+    private var bmp: Bitmap? = null
+    private var lastRun = 0L
+    private var lastAct = 0L
+    private val acts = ArrayList<Long>()
+    private var fpsCount = 0
+    private var fpsT = 0L
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
+        when (i?.action) {
+            ACTION_AUTO_OFF -> { Config.auto = false; return START_NOT_STICKY }
+            ACTION_STOP -> { stopSelf(); return START_NOT_STICKY }
+        }
+        if (State.running) return START_NOT_STICKY
+        startFg()
+
+        val code = i?.getIntExtra("code", 0) ?: 0
+        val data: Intent? = if (Build.VERSION.SDK_INT >= 33)
+            i?.getParcelableExtra("data", Intent::class.java)
+        else @Suppress("DEPRECATION") i?.getParcelableExtra("data")
+        if (data == null) { stopSelf(); return START_NOT_STICKY }
+
+        try {
+            val mpm = getSystemService(MediaProjectionManager::class.java)
+            val proj = mpm.getMediaProjection(code, data)
+            projection = proj
+            val th = HandlerThread("analysis")
+            th.start()
+            thread = th
+            val h = Handler(th.looper)
+            proj.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() { stopSelf() }
+            }, h)
+
+            val det = Detector(this)
+            detector = det
+            State.modelLoaded = det.loaded
+            State.error = if (det.loaded) "" else State.error
+
+            val m = resources.displayMetrics
+            val w = maxOf(m.widthPixels, m.heightPixels)
+            val hh = minOf(m.widthPixels, m.heightPixels)
+
+            val ov = OverlayView(this)
+            overlay = ov
+            val wmgr = getSystemService(WindowManager::class.java)
+            wm = wmgr
+            val lp = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            )
+            wmgr.addView(ov, lp)
+
+            val rd = ImageReader.newInstance(w, hh, PixelFormat.RGBA_8888, 2)
+            reader = rd
+            vd = proj.createVirtualDisplay(
+                "dls", w, hh, m.densityDpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, rd.surface, null, h
+            )
+            rd.setOnImageAvailableListener({ r ->
+                val img = r.acquireLatestImage()
+                if (img != null) {
+                    try {
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastRun >= 1000L / Config.fps.coerceAtLeast(1)) {
+                            lastRun = now
+                            process(img)
+                        }
+                    } catch (e: Exception) {
+                        State.error = e.message ?: "error"
+                    } finally {
+                        img.close()
+                    }
+                }
+            }, h)
+            State.running = true
+        } catch (e: Exception) {
+            State.error = e.message ?: "error al iniciar"
+            stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun process(img: Image) {
+        val pl = img.planes[0]
+        val fullW = pl.rowStride / pl.pixelStride
+        var b = bmp
+        if (b == null || b.width != fullW || b.height != img.height) {
+            b = Bitmap.createBitmap(fullW, img.height, Bitmap.Config.ARGB_8888)
+            bmp = b
+        }
+        pl.buffer.rewind()
+        b!!.copyPixelsFromBuffer(pl.buffer)
+        val frame = if (fullW != img.width) Bitmap.createBitmap(b, 0, 0, img.width, img.height) else b
+
+        val t0 = SystemClock.elapsedRealtime()
+        val raw = detector!!.detect(frame, Config.conf)
+        State.inferMs = SystemClock.elapsedRealtime() - t0
+        val dets = tracker.update(raw)
+        val aim = SmartAim.compute(dets, frame.width, frame.height)
+
+        State.ball = dets.any { it.cls == Cls.BALL }
+        State.goal = dets.any { it.cls == Cls.GOAL }
+        State.own = dets.count { it.cls == Cls.OWN }
+        State.rival = dets.count { it.cls == Cls.RIVAL }
+        State.shoot = aim?.shoot == true
+
+        fpsCount++
+        val now = SystemClock.elapsedRealtime()
+        if (now - fpsT >= 1000) {
+            State.fpsReal = fpsCount * 1000f / (now - fpsT)
+            fpsCount = 0
+            fpsT = now
+        }
+
+        val ov = overlay
+        if (ov != null) {
+            ov.fw = frame.width
+            ov.fh = frame.height
+            ov.dets = dets
+            ov.aim = aim
+            ov.postInvalidate()
+        }
+        if (Config.auto && aim != null && aim.shoot) tryAct(aim)
+        if (frame !== b) frame.recycle()
+    }
+
+    private fun tryAct(a: Aim) {
+        val svc = AutoTapService.instance
+        if (svc == null) { State.lastAction = "Accesibilidad inactiva"; return }
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastAct < 2500) return
+        while (acts.isNotEmpty() && now - acts[0] > 60000) acts.removeAt(0)
+        if (acts.size >= 15) { State.lastAction = "Límite por minuto alcanzado"; return }
+        lastAct = now
+        acts.add(now)
+        val dx = a.target.x - a.from.x
+        val dy = a.target.y - a.from.y
+        val n = hypot(dx, dy).coerceAtLeast(1f)
+        svc.shoot(dx / n, dy / n)
+        State.lastAction = "Disparo automático (${acts.size}/min)"
+    }
+
+    private fun startFg() {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel("cap", "Captura", NotificationManager.IMPORTANCE_LOW)
+        )
+        val off = PendingIntent.getService(
+            this, 1, Intent(this, CaptureService::class.java).setAction(ACTION_AUTO_OFF),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val stop = PendingIntent.getService(
+            this, 2, Intent(this, CaptureService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE
+        )
+        val n = Notification.Builder(this, "cap")
+            .setContentTitle("DLS AutoBot activo")
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .addAction(Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_delete), "Auto OFF", off).build())
+            .addAction(Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_media_pause), "Detener", stop).build())
+            .build()
+        startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+    }
+
+    override fun onDestroy() {
+        Config.auto = false
+        State.running = false
+        try { reader?.setOnImageAvailableListener(null, null) } catch (_: Exception) {}
+        vd?.release(); vd = null
+        reader?.close(); reader = null
+        projection?.stop(); projection = null
+        try { overlay?.let { wm?.removeView(it) } } catch (_: Exception) {}
+        overlay = null
+        thread?.quitSafely(); thread = null
+        detector?.close(); detector = null
+        bmp?.recycle(); bmp = null
+        super.onDestroy()
+    }
+}
+EOF
+
+cat > app/src/main/java/com/dlsautobot/MainActivity.kt <<'EOF'
+package com.dlsautobot
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Color
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.view.View
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.Switch
+import android.widget.TextView
+import android.widget.Toast
+
+class MainActivity : Activity() {
+    private lateinit var status: TextView
+    private val h = Handler(Looper.getMainLooper())
+    private val tick = object : Runnable {
+        override fun run() {
+            status.text = render()
+            h.postDelayed(this, 500)
+        }
+    }
+
+    override fun onCreate(s: Bundle?) {
+        super.onCreate(s)
+        Config.load(this)
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(32, 24, 32, 24)
+            setBackgroundColor(Color.rgb(16, 18, 24))
+        }
+        status = TextView(this).apply { setTextColor(Color.WHITE); textSize = 15f }
+        val left = ScrollView(this).apply { addView(status) }
+        root.addView(left, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(btn("Iniciar análisis") { start() })
+        col.addView(btn("Detener") {
+            startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
+        })
+        col.addView(btn("Permiso de superposición") {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+        })
+        col.addView(btn("Servicio de accesibilidad") {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        })
+        col.addView(seek("Análisis por segundo", 1, 12, Config.fps) { Config.fps = it })
+        col.addView(seek("Confianza mínima %", 10, 90, (Config.conf * 100).toInt()) { Config.conf = it / 100f })
+
+        val sb = Switch(this).apply {
+            text = "Mostrar cajas"; setTextColor(Color.WHITE); isChecked = Config.boxes
+            setOnCheckedChangeListener { _, on -> Config.boxes = on; Config.save(this@MainActivity) }
+        }
+        col.addView(sb)
+        val sa = Switch(this)
+        sa.text = "Automatización (apagada por defecto)"
+        sa.setTextColor(Color.WHITE)
+        sa.setOnCheckedChangeListener { _, on ->
+            if (on && AutoTapService.instance == null) {
+                sa.isChecked = false
+                toast("Primero activá el servicio de accesibilidad")
+            } else {
+                Config.auto = on
+            }
+        }
+        col.addView(sa)
+
+        val right = ScrollView(this).apply { addView(col) }
+        root.addView(right, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        setContentView(root)
+    }
+
+    private fun btn(t: String, f: () -> Unit) = Button(this).apply {
+        text = t
+        setOnClickListener { f() }
+    }
+
+    private fun seek(label: String, lo: Int, hi: Int, cur: Int, on: (Int) -> Unit): View {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val t = TextView(this).apply { setTextColor(Color.WHITE); text = "$label: $cur" }
+        val sk = SeekBar(this)
+        sk.max = hi - lo
+        sk.progress = cur - lo
+        sk.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(b: SeekBar?, p: Int, u: Boolean) {
+                on(p + lo); t.text = "$label: ${p + lo}"
+            }
+            override fun onStartTrackingTouch(b: SeekBar?) {}
+            override fun onStopTrackingTouch(b: SeekBar?) { Config.save(this@MainActivity) }
+        })
+        box.addView(t); box.addView(sk)
+        return box
+    }
+
+    private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_LONG).show()
+
+    private fun start() {
+        if (!Settings.canDrawOverlays(this)) { toast("Falta el permiso de superposición"); return }
+        val mpm = getSystemService(MediaProjectionManager::class.java)
+        startActivityForResult(mpm.createScreenCaptureIntent(), 100)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(rq: Int, rc: Int, d: Intent?) {
+        super.onActivityResult(rq, rc, d)
+        if (rq == 100 && rc == RESULT_OK && d != null) {
+            startForegroundService(
+                Intent(this, CaptureService::class.java).putExtra("code", rc).putExtra("data", d)
+            )
+        }
+    }
+
+    private fun render(): String {
+        val model = if (State.modelLoaded) "cargado" else "NO cargado (falta assets/dls_detector.tflite)"
+        return "IA / modelo: $model\n" +
+            "Análisis: ${if (State.running) "activo" else "detenido"}\n" +
+            "Inferencia: ${State.inferMs} ms · ${"%.1f".format(State.fpsReal)} fps\n\n" +
+            "Detección\n" +
+            "  Pelota: ${if (State.ball) "sí" else "no"}\n" +
+            "  Arco: ${if (State.goal) "sí" else "no"}\n" +
+            "  Propios: ${State.own} · Rivales: ${State.rival}\n\n" +
+            "SMART AIM: ${if (State.shoot) "DISPARAR" else "esperar"}\n" +
+            "Automatización: ${if (Config.auto) "ACTIVA" else "apagada"}\n" +
+            "Última acción: ${State.lastAction}\n" +
+            (if (State.error.isNotEmpty()) "\nError: ${State.error}" else "")
+    }
+
+    override fun onResume() { super.onResume(); h.post(tick) }
+    override fun onPause() { super.onPause(); h.removeCallbacks(tick) }
+}
+EOF
+
+cat > .github/workflows/build.yml <<'EOF'
+name: build
 on:
-  workflow_dispatch:
   push:
-    branches:
-      - main
-
-permissions:
-  contents: read
-
+    branches: [main]
+  workflow_dispatch:
 jobs:
-  build:
+  apk:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Descargar proyecto
-        uses: actions/checkout@v4
-
-      - name: Configurar Java 17
-        uses: actions/setup-java@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
-
-      - name: Configurar Gradle 8.9
-        uses: gradle/actions/setup-gradle@v4
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.9'
-
-      - name: Crear proyecto Android
-        shell: bash
-        run: |
-          mkdir -p app/src/main/java/com/dls/autobot
-          mkdir -p app/src/main/res/values
-
-          cat > settings.gradle <<'EOF'
-          pluginManagement {
-              repositories {
-                  google()
-                  mavenCentral()
-                  gradlePluginPortal()
-              }
-          }
-
-          dependencyResolutionManagement {
-              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
-              repositories {
-                  google()
-                  mavenCentral()
-              }
-          }
-
-          rootProject.name = "DLSAutoBot"
-          include(":app")
-          EOF
-
-          cat > build.gradle <<'EOF'
-          plugins {
-              id 'com.android.application' version '8.7.3' apply false
-              id 'org.jetbrains.kotlin.android' version '2.0.21' apply false
-          }
-          EOF
-
-          cat > gradle.properties <<'EOF'
-          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
-          android.useAndroidX=true
-          kotlin.code.style=official
-          EOF
-
-          cat > app/build.gradle <<'EOF'
-          plugins {
-              id 'com.android.application'
-              id 'org.jetbrains.kotlin.android'
-          }
-
-          android {
-              namespace 'com.dls.autobot'
-              compileSdk 35
-
-              defaultConfig {
-                  applicationId 'com.dls.autobot'
-                  minSdk 30
-                  targetSdk 35
-                  versionCode 5
-                  versionName '5.0'
-              }
-
-              compileOptions {
-                  sourceCompatibility JavaVersion.VERSION_17
-                  targetCompatibility JavaVersion.VERSION_17
-              }
-
-              kotlinOptions {
-                  jvmTarget = '17'
-              }
-          }
-          EOF
-
-          cat > app/src/main/res/values/styles.xml <<'EOF'
-          <resources>
-              <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
-                  <item name="android:fontFamily">sans</item>
-                  <item name="android:colorAccent">#00C853</item>
-                  <item name="android:statusBarColor">#101820</item>
-                  <item name="android:navigationBarColor">#101820</item>
-              </style>
-          </resources>
-          EOF
-
-          cat > app/src/main/AndroidManifest.xml <<'EOF'
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
-              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
-              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
-
-              <application
-                  android:theme="@style/AppTheme"
-                  android:label="DLS AutoBot 5.0"
-                  android:allowBackup="false">
-
-                  <activity
-                      android:name=".MainActivity"
-                      android:exported="true">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN"/>
-                          <category android:name="android.intent.category.LAUNCHER"/>
-                      </intent-filter>
-                  </activity>
-
-              </application>
-          </manifest>
-          EOF
-
-          cat > app/src/main/java/com/dls/autobot/MainActivity.kt <<'EOF'
-          package com.dls.autobot
-
-          import android.app.Activity
-          import android.os.Bundle
-          import android.content.Context
-          import android.content.Intent
-          import android.graphics.Color
-          import android.media.projection.MediaProjectionManager
-          import android.widget.Button
-          import android.widget.LinearLayout
-          import android.widget.TextView
-
-          class MainActivity : Activity() {
-
-              private val captureRequest = 501
-              private lateinit var status: TextView
-
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-
-                  val layout = LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setPadding(28, 40, 28, 28)
-                      setBackgroundColor(Color.rgb(15, 20, 28))
-                  }
-
-                  val title = TextView(this).apply {
-                      text = "DLS AUTOBOT 5.0"
-                      textSize = 26f
-                      setTextColor(Color.WHITE)
-                  }
-                  layout.addView(title)
-
-                  status = TextView(this).apply {
-                      text = "Sistema preparado"
-                      textSize = 16f
-                      setTextColor(Color.GREEN)
-                      setPadding(0, 24, 0, 24)
-                  }
-                  layout.addView(status)
-
-                  val capture = Button(this).apply {
-                      text = "SOLICITAR CAPTURA DE PANTALLA"
-                  }
-                  layout.addView(capture)
-
-                  val root = Button(this).apply {
-                      text = "COMPROBAR MAGISK"
-                  }
-                  layout.addView(root)
-
-                  val analysis = Button(this).apply {
-                      text = "ESTADO DEL APUNTADOR"
-                  }
-                  layout.addView(analysis)
-
-                  capture.setOnClickListener {
-                      val manager = getSystemService(
-                          Context.MEDIA_PROJECTION_SERVICE
-                      ) as MediaProjectionManager
-
-                      startActivityForResult(
-                          manager.createScreenCaptureIntent(),
-                          captureRequest
-                      )
-                  }
-
-                  root.setOnClickListener {
-                      Thread {
-                          val message = try {
-                              val process = Runtime.getRuntime().exec(
-                                  arrayOf("su", "-c", "id")
-                              )
-                              val output = process.inputStream
-                                  .bufferedReader().use { it.readText() }
-                              val exitCode = process.waitFor()
-
-                              if (exitCode == 0 && output.contains("uid=0")) {
-                                  "Magisk: acceso root disponible"
-                              } else {
-                                  "No se confirmó el acceso root"
-                              }
-                          } catch (e: Exception) {
-                              "Error comprobando root"
-                          }
-
-                          runOnUiThread {
-                              status.text = message
-                          }
-                      }.start()
-                  }
-
-                  analysis.setOnClickListener {
-                      status.text =
-                          "Apuntador: pendiente de integrar el detector visual."
-                  }
-
-                  setContentView(layout)
-              }
-
-              @Deprecated("Deprecated in Android")
-              override fun onActivityResult(
-                  requestCode: Int,
-                  resultCode: Int,
-                  data: Intent?
-              ) {
-                  super.onActivityResult(requestCode, resultCode, data)
-
-                  if (requestCode == captureRequest) {
-                      status.text = if (
-                          resultCode == RESULT_OK && data != null
-                      ) {
-                          "Permiso concedido. Captura continua pendiente."
-                      } else {
-                          "Permiso de captura cancelado."
-                      }
-                  }
-              }
-          }
-          EOF
-
-      - name: Compilar APK
-        run: gradle --no-daemon assembleDebug
-
-      - name: Publicar APK
-        uses: actions/upload-artifact@v4
+          gradle-version: 8.9
+      - run: gradle assembleDebug --stacktrace
+      - uses: actions/upload-artifact@v4
         with:
-          name: DLS-AutoBot-5.0
-          path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+          name: dls-autobot-debug
+          path: app/build/outputs/apk/debug/*.apk
+EOF
+
+cat > train/data.yaml <<'EOF'
+path: ../dataset
+train: images/train
+val: images/val
+names:
+  0: ball
+  1: player_own
+  2: player_rival
+  3: goalkeeper
+  4: referee
+  5: goal
+EOF
+
+cat > train/extract_frames.py <<'EOF'
+import cv2, sys, os, glob
+src, out = sys.argv[1], sys.argv[2]
+step = int(sys.argv[3]) if len(sys.argv) > 3 else 15
+os.makedirs(out, exist_ok=True)
+n = 0
+for v in glob.glob(os.path.join(src, "*.mp4")):
+    cap = cv2.VideoCapture(v); i = 0; prev = None
+    while True:
+        ok, f = cap.read()
+        if not ok: break
+        if i % step == 0:
+            g = cv2.cvtColor(cv2.resize(f, (160, 72)), cv2.COLOR_BGR2GRAY)
+            if prev is None or cv2.absdiff(g, prev).mean() > 6:
+                cv2.imwrite(f"{out}/{os.path.basename(v)[:-4]}_{i:06d}.jpg", f)
+                prev = g; n += 1
+        i += 1
+print("frames guardados:", n)
+EOF
+
+cat > train/prelabel.py <<'EOF'
+# uso: python train/prelabel.py frames labels R,G,B   (R,G,B = color de tu camiseta)
+import cv2, sys, glob, os, numpy as np
+from ultralytics import YOLO
+imgs, out, own = sys.argv[1], sys.argv[2], np.array([int(x) for x in sys.argv[3].split(",")])
+os.makedirs(out, exist_ok=True)
+m = YOLO("yolov8n.pt")
+for p in glob.glob(os.path.join(imgs, "*.jpg")):
+    im = cv2.imread(p); H, W = im.shape[:2]; lines = []
+    for b in m(im, classes=[0], imgsz=1280, conf=0.15, verbose=False)[0].boxes.xyxy.cpu().numpy():
+        x1, y1, x2, y2 = map(int, b)
+        torso = im[y1:y1 + (y2 - y1) // 2, x1:x2]
+        if torso.size == 0: continue
+        rgb = torso.reshape(-1, 3).mean(0)[::-1]
+        c = 1 if np.linalg.norm(rgb - own) < 70 else 2
+        lines.append(f"{c} {(x1+x2)/2/W:.6f} {(y1+y2)/2/H:.6f} {(x2-x1)/W:.6f} {(y2-y1)/H:.6f}")
+    open(os.path.join(out, os.path.basename(p)[:-4] + ".txt"), "w").write("\n".join(lines))
+EOF
+
+cat > train/train.sh <<'EOF'
+#!/usr/bin/env bash
+set -e
+pip install ultralytics
+yolo detect train data=train/data.yaml model=yolov8n.pt imgsz=640 epochs=100 batch=16
+yolo export model=runs/detect/train/weights/best.pt format=tflite imgsz=640
+cp runs/detect/train/weights/best_saved_model/best_float32.tflite app/src/main/assets/dls_detector.tflite
+EOF
+chmod +x train/train.sh
+
+cat > README.md <<'EOF'
+# DLS AutoBot
+
+1. Subí el repo a GitHub (rama main). Actions compila y publica el APK en Artifacts.
+2. Instalá el APK. Dentro de la app: permiso de superposición, luego "Iniciar análisis".
+3. Modelo: grabá partidos (adb shell screenrecord), corré train/extract_frames.py, train/prelabel.py,
+   corregí etiquetas en CVAT/Roboflow (clases en train/data.yaml), exportá en formato YOLO a dataset/
+   y ejecutá train/train.sh. El modelo queda en app/src/main/assets/dls_detector.tflite; volvé a compilar.
+4. Automatización: activá el servicio de accesibilidad, luego el interruptor en la app.
+   Se apaga sola al detener el análisis; la notificación tiene "Auto OFF". Calibrá joyX/joyY/btnX/btnY en Config.
+Sin modelo la app corre pero no detecta nada.
+EOF
+
+git init -q 2>/dev/null; git add -A; git commit -qm "DLS AutoBot inicial" 2>/dev/null; ls
