@@ -1,5 +1,5 @@
 
-name: DLS AutoBot 3.0
+name: DLS AutoBot 4.0 FULL AUTO
 
 on:
   workflow_dispatch:
@@ -17,7 +17,7 @@ jobs:
       - name: Descargar proyecto
         uses: actions/checkout@v4
 
-      - name: Configurar Java
+      - name: Configurar Java 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
@@ -75,8 +75,8 @@ jobs:
                   applicationId = "com.dls.autobot"
                   minSdk = 30
                   targetSdk = 35
-                  versionCode = 3
-                  versionName = "3.0"
+                  versionCode = 4
+                  versionName = "4.0"
               }
 
               compileOptions {
@@ -99,6 +99,7 @@ jobs:
               implementation("androidx.compose.ui:ui")
               implementation("androidx.compose.ui:ui-tooling-preview")
               implementation("androidx.compose.material3:material3")
+              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
           }
           EOF
 
@@ -111,11 +112,12 @@ jobs:
 
               <application
                   android:theme="@android:style/Theme.Material.Light.NoActionBar"
-                  android:label="DLS AutoBot"
+                  android:label="DLS AutoBot 4.0"
                   android:allowBackup="false">
 
                   <activity
                       android:name=".MainActivity"
+                      android:screenOrientation="unspecified"
                       android:exported="true">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
@@ -131,6 +133,90 @@ jobs:
           </manifest>
           EOF
 
+          cat > app/src/main/java/com/dls/autobot/RootController.kt <<'EOF'
+          package com.dls.autobot
+
+          import java.util.concurrent.TimeUnit
+
+          object RootController {
+
+              data class Result(
+                  val success: Boolean,
+                  val output: String
+              )
+
+              fun checkRoot(): Result {
+                  return execute("id")
+              }
+
+              fun tap(x: Int, y: Int): Result {
+                  if (x < 0 || y < 0) {
+                      return Result(false, "Coordenadas inválidas")
+                  }
+
+                  return execute("input tap $x $y")
+              }
+
+              fun swipe(
+                  x1: Int,
+                  y1: Int,
+                  x2: Int,
+                  y2: Int,
+                  duration: Int = 300
+              ): Result {
+                  if (
+                      x1 < 0 || y1 < 0 ||
+                      x2 < 0 || y2 < 0 ||
+                      duration !in 50..3000
+                  ) {
+                      return Result(false, "Parámetros inválidos")
+                  }
+
+                  return execute(
+                      "input swipe $x1 $y1 $x2 $y2 $duration"
+                  )
+              }
+
+              private fun execute(command: String): Result {
+                  return try {
+                      val process = ProcessBuilder(
+                          "su",
+                          "-c",
+                          command
+                      ).redirectErrorStream(true).start()
+
+                      val finished = process.waitFor(
+                          4,
+                          TimeUnit.SECONDS
+                      )
+
+                      if (!finished) {
+                          process.destroyForcibly()
+                          return Result(false, "Tiempo de espera agotado")
+                      }
+
+                      val output = process.inputStream
+                          .bufferedReader()
+                          .use { it.readText() }
+                          .trim()
+
+                      Result(
+                          process.exitValue() == 0,
+                          output.ifBlank {
+                              if (process.exitValue() == 0) {
+                                  "Comando ejecutado"
+                              } else {
+                                  "Error ejecutando comando"
+                              }
+                          }
+                      )
+                  } catch (e: Exception) {
+                      Result(false, e.message ?: "Error Root")
+                  }
+              }
+          }
+          EOF
+
           cat > app/src/main/java/com/dls/autobot/VisionEngine.kt <<'EOF'
           package com.dls.autobot
 
@@ -138,65 +224,43 @@ jobs:
           import android.graphics.Color
 
           data class VisionReport(
-              val pinkZones: Int,
-              val blueZones: Int,
+              val fieldFound: Boolean,
+              val greenPercent: Int,
               val pinkSamples: Int,
               val blueSamples: Int,
-              val fieldFound: Boolean
-          ) {
-              fun display(): String {
-                  if (!fieldFound) {
-                      return "No se detectó claramente el campo."
-                  }
-
-                  return """
-                  ANÁLISIS VISUAL
-
-                  Zonas rosas: $pinkZones
-                  Zonas azules: $blueZones
-
-                  Muestras rosas: $pinkSamples
-                  Muestras azules: $blueSamples
-
-                  Equipos: candidatos por color.
-                  Pelota: pendiente de detección.
-                  """.trimIndent()
-              }
-          }
+              val ballCandidate: Boolean,
+              val message: String
+          )
 
           object VisionEngine {
-
-              private const val STEP = 4
 
               fun analyze(bitmap: Bitmap): VisionReport {
                   val width = bitmap.width
                   val height = bitmap.height
 
-                  val gridW = (width + STEP - 1) / STEP
-                  val gridH = (height + STEP - 1) / STEP
+                  if (width <= 0 || height <= 0) {
+                      return emptyReport("Imagen inválida")
+                  }
 
-                  val pixels = IntArray(width * height)
-                  bitmap.getPixels(
-                      pixels, 0, width,
-                      0, 0, width, height
-                  )
+                  val step = 5
+                  var total = 0
+                  var green = 0
+                  var pink = 0
+                  var blue = 0
+                  var white = 0
 
-                  val greenRows = BooleanArray(gridH)
+                  var y = 0
+                  while (y < height) {
+                      var x = 0
 
-                  // Encontrar las filas donde predomina el césped.
-                  for (gy in 0 until gridH) {
-                      val y = gy * STEP
-                      var green = 0
-                      var total = 0
-
-                      for (gx in 0 until gridW) {
-                          val color = pixels[
-                              y * width + gx * STEP
-                          ]
+                      while (x < width) {
+                          val color = bitmap.getPixel(x, y)
 
                           val r = Color.red(color)
                           val g = Color.green(color)
                           val b = Color.blue(color)
+
+                          total++
 
                           if (
                               g > 65 &&
@@ -207,445 +271,66 @@ jobs:
                               green++
                           }
 
-                          total++
-                      }
-
-                      greenRows[gy] =
-                          total > 0 && green.toFloat() / total > 0.18f
-                  }
-
-                  // Buscar el tramo continuo de césped más largo.
-                  var bestStart = -1
-                  var bestEnd = -1
-                  var start = -1
-
-                  for (i in 0..gridH) {
-                      val active =
-                          i < gridH && greenRows[i]
-
-                      if (active && start == -1) {
-                          start = i
-                      }
-
-                      if (!active && start != -1) {
-                          val end = i - 1
-
                           if (
-                              end - start >
-                              bestEnd - bestStart
-                          ) {
-                              bestStart = start
-                              bestEnd = end
-                          }
-
-                          start = -1
-                      }
-                  }
-
-                  if (
-                      bestStart < 0 ||
-                      bestEnd - bestStart < 4
-                  ) {
-                      return VisionReport(
-                          0, 0, 0, 0, false
-                      )
-                  }
-
-                  val pink = BooleanArray(gridW * gridH)
-                  val blue = BooleanArray(gridW * gridH)
-
-                  var pinkSamples = 0
-                  var blueSamples = 0
-
-                  val yStart = bestStart +
-                      (bestEnd - bestStart) / 12
-
-                  val yEnd = bestEnd -
-                      (bestEnd - bestStart) / 12
-
-                  // Identificar muestras de colores de los equipos.
-                  for (gy in yStart..yEnd) {
-                      val y = gy * STEP
-
-                      for (gx in 0 until gridW) {
-                          val x = gx * STEP
-                          if (x >= width || y >= height) continue
-
-                          val color = pixels[y * width + x]
-
-                          val r = Color.red(color)
-                          val g = Color.green(color)
-                          val b = Color.blue(color)
-
-                          val index = gy * gridW + gx
-
-                          val isPink =
                               r > 130 &&
                               b > 90 &&
-                              r > g * 1.35f &&
-                              b > g * 1.12f
+                              r > g * 1.35 &&
+                              b > g * 1.12
+                          ) {
+                              pink++
+                          }
 
-                          val isBlue =
+                          if (
                               b > 105 &&
                               g > 75 &&
-                              b > r * 1.18f &&
-                              g > r * 1.03f
-
-                          if (isPink) {
-                              pink[index] = true
-                              pinkSamples++
+                              b > r * 1.18 &&
+                              g > r * 1.03
+                          ) {
+                              blue++
                           }
 
-                          if (isBlue) {
-                              blue[index] = true
-                              blueSamples++
+                          if (
+                              r > 220 &&
+                              g > 220 &&
+                              b > 220
+                          ) {
+                              white++
                           }
+
+                          x += step
                       }
+
+                      y += step
+                  }
+
+                  val greenPercent =
+                      if (total > 0) green * 100 / total else 0
+
+                  val fieldFound = greenPercent >= 12
+
+                  // Un candidato blanco no confirma que sea la pelota.
+                  val ballCandidate = white > 0
+
+                  val message = if (fieldFound) {
+                      "Campo probable detectado. Objetos por color: experimentales."
+                  } else {
+                      "No se pudo identificar claramente el campo."
                   }
 
                   return VisionReport(
-                      countZones(pink, gridW, gridH, yStart, yEnd),
-                      countZones(blue, gridW, gridH, yStart, yEnd),
-                      pinkSamples,
-                      blueSamples,
-                      true
+                      fieldFound,
+                      greenPercent,
+                      pink,
+                      blue,
+                      ballCandidate,
+                      message
                   )
               }
 
-              private fun countZones(
-                  mask: BooleanArray,
-                  width: Int,
-                  height: Int,
-                  minY: Int,
-                  maxY: Int
-              ): Int {
-
-                  val visited = BooleanArray(mask.size)
-                  val queue = IntArray(mask.size)
-                  var zones = 0
-
-                  for (y in minY..maxY) {
-                      for (x in 0 until width) {
-                          val first = y * width + x
-
-                          if (!mask[first] || visited[first]) {
-                              continue
-                          }
-
-                          var head = 0
-                          var tail = 0
-
-                          queue[tail++] = first
-                          visited[first] = true
-
-                          var minX = x
-                          var maxX = x
-                          var top = y
-                          var bottom = y
-
-                          while (head < tail) {
-                              val current = queue[head++]
-                              val cx = current % width
-                              val cy = current / width
-
-                              minX = minOf(minX, cx)
-                              maxX = maxOf(maxX, cx)
-                              top = minOf(top, cy)
-                              bottom = maxOf(bottom, cy)
-
-                              for (dy in -1..1) {
-                                  for (dx in -1..1) {
-                                      if (dx == 0 && dy == 0) {
-                                          continue
-                                      }
-
-                                      val nx = cx + dx
-                                      val ny = cy + dy
-
-                                      if (
-                                          nx !in 0 until width ||
-                                          ny !in minY..maxY
-                                      ) continue
-
-                                      val next = ny * width + nx
-
-                                      if (
-                                          mask[next] &&
-                                          !visited[next]
-                                      ) {
-                                          visited[next] = true
-                                          queue[tail++] = next
-                                      }
-                                  }
-                              }
-                          }
-
-                          // Ignorar manchas demasiado pequeñas o grandes.
-                          val boxWidth = maxX - minX + 1
-                          val boxHeight = bottom - top + 1
-
-                          if (
-                              tail in 2..80 &&
-                              boxWidth <= 25 &&
-                              boxHeight <= 25
-                          ) {
-                              zones++
-                          }
-                      }
-                  }
-
-                  return zones
-              }
-          }
-          EOF
-
-          cat > app/src/main/java/com/dls/autobot/MainActivity.kt <<'EOF'
-          package com.dls.autobot
-
-          import android.app.Activity
-          import android.content.*
-          import android.graphics.Bitmap
-          import android.graphics.BitmapFactory
-          import android.media.projection.MediaProjectionManager
-          import android.os.Build
-          import android.os.Bundle
-          import androidx.activity.ComponentActivity
-          import androidx.activity.compose.setContent
-          import androidx.activity.result.contract.ActivityResultContracts
-          import androidx.compose.foundation.Image
-          import androidx.compose.foundation.layout.*
-          import androidx.compose.foundation.rememberScrollState
-          import androidx.compose.foundation.verticalScroll
-          import androidx.compose.material3.*
-          import androidx.compose.runtime.*
-          import androidx.compose.ui.Alignment
-          import androidx.compose.ui.Modifier
-          import androidx.compose.ui.graphics.asImageBitmap
-          import androidx.compose.ui.layout.ContentScale
-          import androidx.compose.ui.unit.dp
-
-          class MainActivity : ComponentActivity() {
-
-              private var preview by mutableStateOf<Bitmap?>(null)
-              private var status by mutableStateOf("Sistema preparado")
-              private var report by mutableStateOf("Esperando imágenes...")
-              private var capturing by mutableStateOf(false)
-
-              private val captureLauncher =
-                  registerForActivityResult(
-                      ActivityResultContracts.StartActivityForResult()
-                  ) { result ->
-
-                      if (
-                          result.resultCode == Activity.RESULT_OK &&
-                          result.data != null
-                      ) {
-                          val serviceIntent = Intent(
-                              this,
-                              ScreenCaptureService::class.java
-                          ).apply {
-                              putExtra("resultCode", result.resultCode)
-                              putExtra("captureData", result.data)
-                          }
-
-                          startForegroundService(serviceIntent)
-                          capturing = true
-                          status = "Captura activa"
-                      } else {
-                          status = "Permiso cancelado"
-                      }
-                  }
-
-              private val receiver = object : BroadcastReceiver() {
-                  override fun onReceive(
-                      context: Context?,
-                      intent: Intent?
-                  ) {
-                      val path =
-                          intent?.getStringExtra("framePath")
-                              ?: return
-
-                      val source = BitmapFactory.decodeFile(path)
-                          ?: return
-
-                      try {
-                          val result = VisionEngine.analyze(source)
-                          report = result.display()
-
-                          val targetWidth = minOf(600, source.width)
-                          val targetHeight =
-                              source.height * targetWidth / source.width
-
-                          val scaled = Bitmap.createScaledBitmap(
-                              source,
-                              targetWidth,
-                              targetHeight,
-                              true
-                          )
-
-                          preview = scaled
-
-                          status = "Imagen analizada correctamente"
-
-                          if (scaled !== source) {
-                              source.recycle()
-                          }
-                      } catch (e: Exception) {
-                          status = "Error: ${e.message}"
-                          source.recycle()
-                      }
-                  }
-              }
-
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-
-                  val filter = IntentFilter(
-                      ScreenCaptureService.ACTION_FRAME
+              private fun emptyReport(message: String) =
+                  VisionReport(
+                      false, 0, 0, 0, false, message
                   )
-
-                  if (Build.VERSION.SDK_INT >= 33) {
-                      registerReceiver(
-                          receiver,
-                          filter,
-                          Context.RECEIVER_NOT_EXPORTED
-                      )
-                  } else {
-                      @Suppress("DEPRECATION")
-                      registerReceiver(receiver, filter)
-                  }
-
-                  setContent {
-                      MaterialTheme {
-                          BotScreen(
-                              status,
-                              report,
-                              preview,
-                              capturing,
-                              onStart = { requestCapture() },
-                              onStop = { stopCapture() }
-                          )
-                      }
-                  }
-              }
-
-              private fun requestCapture() {
-                  val manager = getSystemService(
-                      MediaProjectionManager::class.java
-                  )
-
-                  captureLauncher.launch(
-                      manager.createScreenCaptureIntent()
-                  )
-              }
-
-              private fun stopCapture() {
-                  stopService(
-                      Intent(this, ScreenCaptureService::class.java)
-                  )
-
-                  capturing = false
-                  status = "Captura detenida. Última imagen conservada."
-              }
-
-              override fun onDestroy() {
-                  try {
-                      unregisterReceiver(receiver)
-                  } catch (_: Exception) {
-                  }
-
-                  super.onDestroy()
-              }
-          }
-
-          @Composable
-          fun BotScreen(
-              status: String,
-              report: String,
-              preview: Bitmap?,
-              capturing: Boolean,
-              onStart: () -> Unit,
-              onStop: () -> Unit
-          ) {
-              Column(
-                  modifier = Modifier
-                      .fillMaxSize()
-                      .verticalScroll(rememberScrollState())
-                      .padding(20.dp),
-                  horizontalAlignment = Alignment.CenterHorizontally
-              ) {
-                  Text(
-                      "DLS AUTO BOT",
-                      style = MaterialTheme.typography.headlineLarge
-                  )
-
-                  Text("VERSION 3.0")
-
-                  Spacer(Modifier.height(18.dp))
-
-                  Text("ESTADO: $status")
-
-                  Spacer(Modifier.height(12.dp))
-
-                  Button(
-                      onClick = onStart,
-                      enabled = !capturing
-                  ) {
-                      Text("INICIAR ANALISIS")
-                  }
-
-                  OutlinedButton(
-                      onClick = onStop,
-                      enabled = capturing
-                  ) {
-                      Text("DETENER Y CONSERVAR IMAGEN")
-                  }
-
-                  Spacer(Modifier.height(24.dp))
-
-                  Text(
-                      "ANALISIS VISUAL",
-                      style = MaterialTheme.typography.titleLarge
-                  )
-
-                  Spacer(Modifier.height(12.dp))
-
-                  Surface(
-                      color = MaterialTheme.colorScheme.surfaceVariant,
-                      shape = MaterialTheme.shapes.large,
-                      modifier = Modifier.fillMaxWidth()
-                  ) {
-                      Text(
-                          report,
-                          modifier = Modifier.padding(16.dp)
-                      )
-                  }
-
-                  Spacer(Modifier.height(20.dp))
-
-                  Text("ULTIMA IMAGEN CAPTURADA")
-
-                  Spacer(Modifier.height(10.dp))
-
-                  if (preview != null) {
-                      Image(
-                          bitmap = preview.asImageBitmap(),
-                          contentDescription = "Imagen analizada",
-                          modifier = Modifier
-                              .fillMaxWidth()
-                              .height(340.dp),
-                          contentScale = ContentScale.Fit
-                      )
-                  } else {
-                      Text("Esperando captura...")
-                  }
-
-                  Spacer(Modifier.height(20.dp))
-
-                  Text("Samsung Galaxy A12")
-                  Text("Detección experimental por colores")
-                  Text("La pelota todavía no está identificada.")
-              }
           }
           EOF
 
@@ -681,6 +366,7 @@ jobs:
                       "com.dls.autobot.NEW_FRAME"
 
                   private const val CHANNEL = "dls_capture"
+                  private const val NOTIFICATION_ID = 4001
               }
 
               private var projection: MediaProjection? = null
@@ -696,64 +382,60 @@ jobs:
                   startId: Int
               ): Int {
 
-                  if (intent?.action == "STOP") {
-                      stopSelf()
-                      return START_NOT_STICKY
-                  }
-
                   createNotificationChannel()
 
                   val notification =
                       Notification.Builder(this, CHANNEL)
-                          .setContentTitle("DLS AutoBot 3.0")
+                          .setContentTitle("DLS AutoBot 4.0")
                           .setContentText("Análisis visual activo")
-                          .setSmallIcon(
-                              android.R.drawable.ic_menu_camera
-                          )
+                          .setSmallIcon(android.R.drawable.ic_menu_camera)
                           .setOngoing(true)
                           .build()
 
-                  if (Build.VERSION.SDK_INT >= 29) {
-                      startForeground(
-                          1001,
-                          notification,
-                          ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                      )
-                  } else {
-                      startForeground(1001, notification)
-                  }
+                  try {
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          startForeground(
+                              NOTIFICATION_ID,
+                              notification,
+                              ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                          )
+                      } else {
+                          startForeground(
+                              NOTIFICATION_ID,
+                              notification
+                          )
+                      }
 
-                  if (projection == null) {
-                      val resultCode = intent?.getIntExtra(
-                          "resultCode",
-                          Activity.RESULT_CANCELED
-                      ) ?: Activity.RESULT_CANCELED
+                      if (projection == null) {
+                          val resultCode = intent?.getIntExtra(
+                              "resultCode",
+                              Activity.RESULT_CANCELED
+                          ) ?: Activity.RESULT_CANCELED
 
-                      val data: Intent? =
-                          if (Build.VERSION.SDK_INT >= 33) {
-                              intent?.getParcelableExtra(
-                                  "captureData",
-                                  Intent::class.java
-                              )
-                          } else {
-                              @Suppress("DEPRECATION")
-                              intent?.getParcelableExtra("captureData")
+                          val data: Intent? =
+                              if (Build.VERSION.SDK_INT >= 33) {
+                                  intent?.getParcelableExtra(
+                                      "captureData",
+                                      Intent::class.java
+                                  )
+                              } else {
+                                  @Suppress("DEPRECATION")
+                                  intent?.getParcelableExtra("captureData")
+                              }
+
+                          if (
+                              resultCode != Activity.RESULT_OK ||
+                              data == null
+                          ) {
+                              stopSelf()
+                              return START_NOT_STICKY
                           }
 
-                      if (
-                          resultCode != Activity.RESULT_OK ||
-                          data == null
-                      ) {
-                          stopSelf()
-                          return START_NOT_STICKY
-                      }
-
-                      try {
                           startCapture(resultCode, data)
-                      } catch (_: Exception) {
-                          stopSelf()
-                          return START_NOT_STICKY
                       }
+                  } catch (e: Exception) {
+                      stopSelf()
+                      return START_NOT_STICKY
                   }
 
                   return START_NOT_STICKY
@@ -782,7 +464,6 @@ jobs:
                   )
 
                   val metrics = resources.displayMetrics
-
                   val width = metrics.widthPixels
                   val height = metrics.heightPixels
                   val density = metrics.densityDpi
@@ -796,7 +477,6 @@ jobs:
 
                   reader?.setOnImageAvailableListener(
                       { imageReader ->
-
                           val now = SystemClock.elapsedRealtime()
 
                           if (now - lastFrame < 1000) {
@@ -822,7 +502,7 @@ jobs:
 
                               val bitmapWidth =
                                   image.width +
-                                  rowPadding / pixelStride
+                                rowPadding / pixelStride
 
                               val full = Bitmap.createBitmap(
                                   bitmapWidth,
@@ -841,7 +521,6 @@ jobs:
                               )
 
                               full.recycle()
-
                               saveFrame(bitmap)
                               bitmap.recycle()
 
@@ -849,7 +528,6 @@ jobs:
                           } finally {
                               image.close()
                           }
-
                       },
                       Handler(mainLooper)
                   )
@@ -908,8 +586,348 @@ jobs:
                   reader = null
                   projection = null
 
-                  stopForeground(STOP_FOREGROUND_REMOVE)
+                  if (Build.VERSION.SDK_INT >= 24) {
+                      stopForeground(STOP_FOREGROUND_REMOVE)
+                  } else {
+                      @Suppress("DEPRECATION")
+                      stopForeground(true)
+                  }
+
                   super.onDestroy()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/dls/autobot/MainActivity.kt <<'EOF'
+          package com.dls.autobot
+
+          import android.app.Activity
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.Image
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.asImageBitmap
+          import androidx.compose.ui.layout.ContentScale
+          import androidx.compose.ui.unit.dp
+          import kotlin.concurrent.thread
+
+          class MainActivity : ComponentActivity() {
+
+              private var preview by mutableStateOf<Bitmap?>(null)
+              private var status by mutableStateOf("Sistema preparado")
+              private var report by mutableStateOf("Esperando captura...")
+              private var rootStatus by mutableStateOf("Sin comprobar")
+              private var capturing by mutableStateOf(false)
+
+              private val captureLauncher =
+                  registerForActivityResult(
+                      ActivityResultContracts.StartActivityForResult()
+                  ) { result ->
+                      if (
+                          result.resultCode == Activity.RESULT_OK &&
+                          result.data != null
+                      ) {
+                          val serviceIntent = Intent(
+                              this,
+                              ScreenCaptureService::class.java
+                          ).apply {
+                              putExtra("resultCode", result.resultCode)
+                              putExtra("captureData", result.data)
+                          }
+
+                          try {
+                              startForegroundService(serviceIntent)
+                              capturing = true
+                              status = "Iniciando captura..."
+                          } catch (e: Exception) {
+                              status = "No se pudo iniciar: ${e.message}"
+                          }
+                      } else {
+                          status = "Permiso de captura cancelado"
+                      }
+                  }
+
+              private val receiver = object : BroadcastReceiver() {
+                  override fun onReceive(
+                      context: Context?,
+                      intent: Intent?
+                  ) {
+                      val path =
+                          intent?.getStringExtra("framePath") ?: return
+
+                      val source = BitmapFactory.decodeFile(path)
+                          ?: return
+
+                      try {
+                          val result = VisionEngine.analyze(source)
+
+                          report = """
+                              CAMPO: ${if (result.fieldFound) "PROBABLE" else "NO DETECTADO"}
+                              Césped estimado: ${result.greenPercent}%
+                              Muestras rosas: ${result.pinkSamples}
+                              Muestras azules: ${result.blueSamples}
+                              Candidato blanco: ${if (result.ballCandidate) "Sí" else "No"}
+
+                              ${result.message}
+
+                              La pelota y los jugadores todavía no están
+                              identificados de forma fiable.
+                          """.trimIndent()
+
+                          val targetWidth = minOf(600, source.width)
+                          val targetHeight =
+                              source.height * targetWidth / source.width
+
+                          val scaled = Bitmap.createScaledBitmap(
+                              source,
+                              targetWidth,
+                              targetHeight,
+                              true
+                          )
+
+                          preview = scaled
+                          status = "Última captura analizada"
+
+                          if (scaled !== source) {
+                              source.recycle()
+                          }
+                      } catch (e: Exception) {
+                          status = "Error de análisis: ${e.message}"
+                      } finally {
+                          if (!source.isRecycled) source.recycle()
+                      }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val filter = IntentFilter(
+                      ScreenCaptureService.ACTION_FRAME
+                  )
+
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      registerReceiver(
+                          receiver,
+                          filter,
+                          Context.RECEIVER_NOT_EXPORTED
+                      )
+                  } else {
+                      @Suppress("DEPRECATION")
+                      registerReceiver(receiver, filter)
+                  }
+
+                  setContent {
+                      MaterialTheme {
+                          BotScreen(
+                              status = status,
+                              report = report,
+                              preview = preview,
+                              capturing = capturing,
+                              rootStatus = rootStatus,
+                              onStart = { requestCapture() },
+                              onStop = { stopCapture() },
+                              onRootCheck = { checkRoot() }
+                          )
+                      }
+                  }
+              }
+
+              private fun requestCapture() {
+                  val manager = getSystemService(
+                      MediaProjectionManager::class.java
+                  )
+
+                  captureLauncher.launch(
+                      manager.createScreenCaptureIntent()
+                  )
+              }
+
+              private fun stopCapture() {
+                  stopService(
+                      Intent(this, ScreenCaptureService::class.java)
+                  )
+
+                  capturing = false
+                  status = "Captura detenida"
+              }
+
+              private fun checkRoot() {
+                  rootStatus = "Comprobando Magisk..."
+
+                  thread {
+                      val result = RootController.checkRoot()
+
+                      runOnUiThread {
+                          rootStatus = if (result.success) {
+                              "Root disponible: ${result.output}"
+                          } else {
+                              "Root no disponible: ${result.output}"
+                          }
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  try {
+                      unregisterReceiver(receiver)
+                  } catch (_: Exception) {
+                  }
+
+                  super.onDestroy()
+              }
+          }
+
+          @Composable
+          fun BotScreen(
+              status: String,
+              report: String,
+              preview: Bitmap?,
+              capturing: Boolean,
+              rootStatus: String,
+              onStart: () -> Unit,
+              onStop: () -> Unit,
+              onRootCheck: () -> Unit
+          ) {
+              Column(
+                  modifier = Modifier
+                      .fillMaxSize()
+                      .verticalScroll(rememberScrollState())
+                      .padding(18.dp),
+                  horizontalAlignment = Alignment.CenterHorizontally
+              ) {
+                  Text(
+                      "DLS AUTO BOT",
+                      style = MaterialTheme.typography.headlineLarge
+                  )
+
+                  Text(
+                      "VERSION 4.0 ROOT EDITION",
+                      style = MaterialTheme.typography.labelLarge
+                  )
+
+                  Spacer(Modifier.height(18.dp))
+
+                  Card(Modifier.fillMaxWidth()) {
+                      Column(Modifier.padding(16.dp)) {
+                          Text("ESTADO DEL SISTEMA")
+                          Text(status)
+                          Spacer(Modifier.height(8.dp))
+                          Text("MAGISK / ROOT")
+                          Text(rootStatus)
+
+                          Button(
+                              onClick = onRootCheck,
+                              modifier = Modifier.fillMaxWidth()
+                          ) {
+                              Text("COMPROBAR ROOT")
+                          }
+                      }
+                  }
+
+                  Spacer(Modifier.height(12.dp))
+
+                  Card(Modifier.fillMaxWidth()) {
+                      Column(
+                          Modifier.padding(16.dp),
+                          horizontalAlignment = Alignment.CenterHorizontally
+                      ) {
+                          Text("CAPTURA DE PANTALLA")
+
+                          Button(
+                              onClick = onStart,
+                              enabled = !capturing,
+                              modifier = Modifier.fillMaxWidth()
+                          ) {
+                              Text("INICIAR ANÁLISIS")
+                          }
+
+                          OutlinedButton(
+                              onClick = onStop,
+                              enabled = capturing,
+                              modifier = Modifier.fillMaxWidth()
+                          ) {
+                              Text("DETENER CAPTURA")
+                          }
+                      }
+                  }
+
+                  Spacer(Modifier.height(12.dp))
+
+                  Card(Modifier.fillMaxWidth()) {
+                      Column(Modifier.padding(16.dp)) {
+                          Text(
+                              "MOTOR DE VISIÓN",
+                              style = MaterialTheme.typography.titleLarge
+                          )
+
+                          Spacer(Modifier.height(8.dp))
+                          Text(report)
+                      }
+                  }
+
+                  Spacer(Modifier.height(12.dp))
+
+                  Card(Modifier.fillMaxWidth()) {
+                      Column(Modifier.padding(12.dp)) {
+                          Text("ÚLTIMA IMAGEN")
+
+                          if (preview != null) {
+                              Image(
+                                  bitmap = preview.asImageBitmap(),
+                                  contentDescription = "Captura del juego",
+                                  modifier = Modifier
+                                      .fillMaxWidth()
+                                      .height(300.dp),
+                                  contentScale = ContentScale.Fit
+                              )
+                          } else {
+                              Text("Todavía no hay capturas.")
+                          }
+                      }
+                  }
+
+                  Spacer(Modifier.height(12.dp))
+
+                  Card(Modifier.fillMaxWidth()) {
+                      Column(Modifier.padding(16.dp)) {
+                          Text("MÓDULOS")
+
+                          Text("• Captura continua de pantalla")
+                          Text("• Análisis experimental de colores")
+                          Text("• Comprobación de permisos Root")
+                          Text("• Motor de comandos táctiles preparado")
+                          Text("• Panel de estado y emergencia")
+
+                          Spacer(Modifier.height(8.dp))
+
+                          Text(
+                              "El control táctil automático y la IA " +
+                              "de juego requieren calibración y pruebas. " +
+                              "No se activan sin configurar los controles."
+                          )
+                      }
+                  }
+
+                  Spacer(Modifier.height(20.dp))
+
+                  Text("Diseñado para pruebas en Samsung Galaxy A12")
               }
           }
           EOF
@@ -926,5 +944,5 @@ jobs:
       - name: Publicar APK
         uses: actions/upload-artifact@v4
         with:
-          name: DLS-AutoBot-3.0
+          name: DLS-AutoBot-4.0
           path: app/build/outputs/apk/debug/*.apk
