@@ -1,5 +1,5 @@
 
-name: DLS AutoBot 2.0 - Screen Capture
+name: DLS AutoBot 3.0
 
 on:
   workflow_dispatch:
@@ -23,7 +23,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Crear proyecto Android
+      - name: Generar proyecto Android
         shell: bash
         run: |
           mkdir -p app/src/main/java/com/dls/autobot
@@ -75,8 +75,8 @@ jobs:
                   applicationId = "com.dls.autobot"
                   minSdk = 30
                   targetSdk = 35
-                  versionCode = 2
-                  versionName = "2.0"
+                  versionCode = 3
+                  versionName = "3.0"
               }
 
               compileOptions {
@@ -131,17 +131,282 @@ jobs:
           </manifest>
           EOF
 
+          cat > app/src/main/java/com/dls/autobot/VisionEngine.kt <<'EOF'
+          package com.dls.autobot
+
+          import android.graphics.Bitmap
+          import android.graphics.Color
+
+          data class VisionReport(
+              val pinkZones: Int,
+              val blueZones: Int,
+              val pinkSamples: Int,
+              val blueSamples: Int,
+              val fieldFound: Boolean
+          ) {
+              fun display(): String {
+                  if (!fieldFound) {
+                      return "No se detectó claramente el campo."
+                  }
+
+                  return """
+                  ANÁLISIS VISUAL
+
+                  Zonas rosas: $pinkZones
+                  Zonas azules: $blueZones
+
+                  Muestras rosas: $pinkSamples
+                  Muestras azules: $blueSamples
+
+                  Equipos: candidatos por color.
+                  Pelota: pendiente de detección.
+                  """.trimIndent()
+              }
+          }
+
+          object VisionEngine {
+
+              private const val STEP = 4
+
+              fun analyze(bitmap: Bitmap): VisionReport {
+                  val width = bitmap.width
+                  val height = bitmap.height
+
+                  val gridW = (width + STEP - 1) / STEP
+                  val gridH = (height + STEP - 1) / STEP
+
+                  val pixels = IntArray(width * height)
+                  bitmap.getPixels(
+                      pixels, 0, width,
+                      0, 0, width, height
+                  )
+
+                  val greenRows = BooleanArray(gridH)
+
+                  // Encontrar las filas donde predomina el césped.
+                  for (gy in 0 until gridH) {
+                      val y = gy * STEP
+                      var green = 0
+                      var total = 0
+
+                      for (gx in 0 until gridW) {
+                          val color = pixels[
+                              y * width + gx * STEP
+                          ]
+
+                          val r = Color.red(color)
+                          val g = Color.green(color)
+                          val b = Color.blue(color)
+
+                          if (
+                              g > 65 &&
+                              g > r * 1.12 &&
+                              g > b * 1.04 &&
+                              g - r > 15
+                          ) {
+                              green++
+                          }
+
+                          total++
+                      }
+
+                      greenRows[gy] =
+                          total > 0 && green.toFloat() / total > 0.18f
+                  }
+
+                  // Buscar el tramo continuo de césped más largo.
+                  var bestStart = -1
+                  var bestEnd = -1
+                  var start = -1
+
+                  for (i in 0..gridH) {
+                      val active =
+                          i < gridH && greenRows[i]
+
+                      if (active && start == -1) {
+                          start = i
+                      }
+
+                      if (!active && start != -1) {
+                          val end = i - 1
+
+                          if (
+                              end - start >
+                              bestEnd - bestStart
+                          ) {
+                              bestStart = start
+                              bestEnd = end
+                          }
+
+                          start = -1
+                      }
+                  }
+
+                  if (
+                      bestStart < 0 ||
+                      bestEnd - bestStart < 4
+                  ) {
+                      return VisionReport(
+                          0, 0, 0, 0, false
+                      )
+                  }
+
+                  val pink = BooleanArray(gridW * gridH)
+                  val blue = BooleanArray(gridW * gridH)
+
+                  var pinkSamples = 0
+                  var blueSamples = 0
+
+                  val yStart = bestStart +
+                      (bestEnd - bestStart) / 12
+
+                  val yEnd = bestEnd -
+                      (bestEnd - bestStart) / 12
+
+                  // Identificar muestras de colores de los equipos.
+                  for (gy in yStart..yEnd) {
+                      val y = gy * STEP
+
+                      for (gx in 0 until gridW) {
+                          val x = gx * STEP
+                          if (x >= width || y >= height) continue
+
+                          val color = pixels[y * width + x]
+
+                          val r = Color.red(color)
+                          val g = Color.green(color)
+                          val b = Color.blue(color)
+
+                          val index = gy * gridW + gx
+
+                          val isPink =
+                              r > 130 &&
+                              b > 90 &&
+                              r > g * 1.35f &&
+                              b > g * 1.12f
+
+                          val isBlue =
+                              b > 105 &&
+                              g > 75 &&
+                              b > r * 1.18f &&
+                              g > r * 1.03f
+
+                          if (isPink) {
+                              pink[index] = true
+                              pinkSamples++
+                          }
+
+                          if (isBlue) {
+                              blue[index] = true
+                              blueSamples++
+                          }
+                      }
+                  }
+
+                  return VisionReport(
+                      countZones(pink, gridW, gridH, yStart, yEnd),
+                      countZones(blue, gridW, gridH, yStart, yEnd),
+                      pinkSamples,
+                      blueSamples,
+                      true
+                  )
+              }
+
+              private fun countZones(
+                  mask: BooleanArray,
+                  width: Int,
+                  height: Int,
+                  minY: Int,
+                  maxY: Int
+              ): Int {
+
+                  val visited = BooleanArray(mask.size)
+                  val queue = IntArray(mask.size)
+                  var zones = 0
+
+                  for (y in minY..maxY) {
+                      for (x in 0 until width) {
+                          val first = y * width + x
+
+                          if (!mask[first] || visited[first]) {
+                              continue
+                          }
+
+                          var head = 0
+                          var tail = 0
+
+                          queue[tail++] = first
+                          visited[first] = true
+
+                          var minX = x
+                          var maxX = x
+                          var top = y
+                          var bottom = y
+
+                          while (head < tail) {
+                              val current = queue[head++]
+                              val cx = current % width
+                              val cy = current / width
+
+                              minX = minOf(minX, cx)
+                              maxX = maxOf(maxX, cx)
+                              top = minOf(top, cy)
+                              bottom = maxOf(bottom, cy)
+
+                              for (dy in -1..1) {
+                                  for (dx in -1..1) {
+                                      if (dx == 0 && dy == 0) {
+                                          continue
+                                      }
+
+                                      val nx = cx + dx
+                                      val ny = cy + dy
+
+                                      if (
+                                          nx !in 0 until width ||
+                                          ny !in minY..maxY
+                                      ) continue
+
+                                      val next = ny * width + nx
+
+                                      if (
+                                          mask[next] &&
+                                          !visited[next]
+                                      ) {
+                                          visited[next] = true
+                                          queue[tail++] = next
+                                      }
+                                  }
+                              }
+                          }
+
+                          // Ignorar manchas demasiado pequeñas o grandes.
+                          val boxWidth = maxX - minX + 1
+                          val boxHeight = bottom - top + 1
+
+                          if (
+                              tail in 2..80 &&
+                              boxWidth <= 25 &&
+                              boxHeight <= 25
+                          ) {
+                              zones++
+                          }
+                      }
+                  }
+
+                  return zones
+              }
+          }
+          EOF
+
           cat > app/src/main/java/com/dls/autobot/MainActivity.kt <<'EOF'
           package com.dls.autobot
 
           import android.app.Activity
-          import android.content.BroadcastReceiver
-          import android.content.Context
-          import android.content.Intent
-          import android.content.IntentFilter
-          import android.media.projection.MediaProjectionManager
+          import android.content.*
           import android.graphics.Bitmap
           import android.graphics.BitmapFactory
+          import android.media.projection.MediaProjectionManager
           import android.os.Build
           import android.os.Bundle
           import androidx.activity.ComponentActivity
@@ -163,14 +428,18 @@ jobs:
 
               private var preview by mutableStateOf<Bitmap?>(null)
               private var status by mutableStateOf("Sistema preparado")
+              private var report by mutableStateOf("Esperando imágenes...")
+              private var capturing by mutableStateOf(false)
 
               private val captureLauncher =
                   registerForActivityResult(
                       ActivityResultContracts.StartActivityForResult()
                   ) { result ->
-                      if (result.resultCode == Activity.RESULT_OK &&
-                          result.data != null) {
 
+                      if (
+                          result.resultCode == Activity.RESULT_OK &&
+                          result.data != null
+                      ) {
                           val serviceIntent = Intent(
                               this,
                               ScreenCaptureService::class.java
@@ -179,26 +448,51 @@ jobs:
                               putExtra("captureData", result.data)
                           }
 
-                          if (Build.VERSION.SDK_INT >= 26) {
-                              startForegroundService(serviceIntent)
-                          } else {
-                              startService(serviceIntent)
-                          }
-
-                          status = "Captura iniciada"
+                          startForegroundService(serviceIntent)
+                          capturing = true
+                          status = "Captura activa"
                       } else {
-                          status = "Permiso de captura cancelado"
+                          status = "Permiso cancelado"
                       }
                   }
 
-              private val frameReceiver = object : BroadcastReceiver() {
-                  override fun onReceive(context: Context?, intent: Intent?) {
-                      val path = intent?.getStringExtra("framePath") ?: return
-                      val bitmap = BitmapFactory.decodeFile(path)
+              private val receiver = object : BroadcastReceiver() {
+                  override fun onReceive(
+                      context: Context?,
+                      intent: Intent?
+                  ) {
+                      val path =
+                          intent?.getStringExtra("framePath")
+                              ?: return
 
-                      if (bitmap != null) {
-                          preview = bitmap
-                          status = "Capturando pantalla correctamente"
+                      val source = BitmapFactory.decodeFile(path)
+                          ?: return
+
+                      try {
+                          val result = VisionEngine.analyze(source)
+                          report = result.display()
+
+                          val targetWidth = minOf(600, source.width)
+                          val targetHeight =
+                              source.height * targetWidth / source.width
+
+                          val scaled = Bitmap.createScaledBitmap(
+                              source,
+                              targetWidth,
+                              targetHeight,
+                              true
+                          )
+
+                          preview = scaled
+
+                          status = "Imagen analizada correctamente"
+
+                          if (scaled !== source) {
+                              source.recycle()
+                          }
+                      } catch (e: Exception) {
+                          status = "Error: ${e.message}"
+                          source.recycle()
                       }
                   }
               }
@@ -206,24 +500,28 @@ jobs:
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
 
-                  val filter = IntentFilter(ScreenCaptureService.ACTION_FRAME)
+                  val filter = IntentFilter(
+                      ScreenCaptureService.ACTION_FRAME
+                  )
 
                   if (Build.VERSION.SDK_INT >= 33) {
                       registerReceiver(
-                          frameReceiver,
+                          receiver,
                           filter,
                           Context.RECEIVER_NOT_EXPORTED
                       )
                   } else {
                       @Suppress("DEPRECATION")
-                      registerReceiver(frameReceiver, filter)
+                      registerReceiver(receiver, filter)
                   }
 
                   setContent {
                       MaterialTheme {
                           BotScreen(
-                              status = status,
-                              preview = preview,
+                              status,
+                              report,
+                              preview,
+                              capturing,
                               onStart = { requestCapture() },
                               onStop = { stopCapture() }
                           )
@@ -235,6 +533,7 @@ jobs:
                   val manager = getSystemService(
                       MediaProjectionManager::class.java
                   )
+
                   captureLauncher.launch(
                       manager.createScreenCaptureIntent()
                   )
@@ -244,15 +543,17 @@ jobs:
                   stopService(
                       Intent(this, ScreenCaptureService::class.java)
                   )
-                  status = "Captura detenida"
-                  preview = null
+
+                  capturing = false
+                  status = "Captura detenida. Última imagen conservada."
               }
 
               override fun onDestroy() {
                   try {
-                      unregisterReceiver(frameReceiver)
+                      unregisterReceiver(receiver)
                   } catch (_: Exception) {
                   }
+
                   super.onDestroy()
               }
           }
@@ -260,7 +561,9 @@ jobs:
           @Composable
           fun BotScreen(
               status: String,
+              report: String,
               preview: Bitmap?,
+              capturing: Boolean,
               onStart: () -> Unit,
               onStop: () -> Unit
           ) {
@@ -276,60 +579,72 @@ jobs:
                       style = MaterialTheme.typography.headlineLarge
                   )
 
-                  Text("Versión 2.0")
+                  Text("VERSION 3.0")
 
-                  Spacer(Modifier.height(20.dp))
+                  Spacer(Modifier.height(18.dp))
 
-                  Text("ESTADO DEL SISTEMA")
+                  Text("ESTADO: $status")
 
-                  Text(status)
+                  Spacer(Modifier.height(12.dp))
 
-                  Spacer(Modifier.height(20.dp))
-
-                  Button(onClick = onStart) {
-                      Text("INICIAR CAPTURA")
+                  Button(
+                      onClick = onStart,
+                      enabled = !capturing
+                  ) {
+                      Text("INICIAR ANALISIS")
                   }
 
-                  Spacer(Modifier.height(10.dp))
-
-                  OutlinedButton(onClick = onStop) {
-                      Text("DETENER CAPTURA")
+                  OutlinedButton(
+                      onClick = onStop,
+                      enabled = capturing
+                  ) {
+                      Text("DETENER Y CONSERVAR IMAGEN")
                   }
 
                   Spacer(Modifier.height(24.dp))
 
-                  Text("VISTA PREVIA DEL PARTIDO")
+                  Text(
+                      "ANALISIS VISUAL",
+                      style = MaterialTheme.typography.titleLarge
+                  )
 
                   Spacer(Modifier.height(12.dp))
 
-                  if (preview != null) {
-                      Image(
-                          bitmap = preview.asImageBitmap(),
-                          contentDescription = "Captura de pantalla",
-                          modifier = Modifier
-                              .fillMaxWidth()
-                              .height(350.dp),
-                          contentScale = ContentScale.Fit
+                  Surface(
+                      color = MaterialTheme.colorScheme.surfaceVariant,
+                      shape = MaterialTheme.shapes.large,
+                      modifier = Modifier.fillMaxWidth()
+                  ) {
+                      Text(
+                          report,
+                          modifier = Modifier.padding(16.dp)
                       )
-                  } else {
-                      Surface(
-                          modifier = Modifier
-                              .fillMaxWidth()
-                              .height(220.dp),
-                          color = MaterialTheme.colorScheme.surfaceVariant
-                      ) {
-                          Box(
-                              contentAlignment = Alignment.Center
-                          ) {
-                              Text("Esperando captura...")
-                          }
-                      }
                   }
 
                   Spacer(Modifier.height(20.dp))
 
-                  Text("DLS AutoBot - Samsung Galaxy A12")
-                  Text("Reconocimiento visual: próxima etapa")
+                  Text("ULTIMA IMAGEN CAPTURADA")
+
+                  Spacer(Modifier.height(10.dp))
+
+                  if (preview != null) {
+                      Image(
+                          bitmap = preview.asImageBitmap(),
+                          contentDescription = "Imagen analizada",
+                          modifier = Modifier
+                              .fillMaxWidth()
+                              .height(340.dp),
+                          contentScale = ContentScale.Fit
+                      )
+                  } else {
+                      Text("Esperando captura...")
+                  }
+
+                  Spacer(Modifier.height(20.dp))
+
+                  Text("Samsung Galaxy A12")
+                  Text("Detección experimental por colores")
+                  Text("La pelota todavía no está identificada.")
               }
           }
           EOF
@@ -337,9 +652,14 @@ jobs:
           cat > app/src/main/java/com/dls/autobot/ScreenCaptureService.kt <<'EOF'
           package com.dls.autobot
 
-          import android.app.*
+          import android.app.Activity
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
           import android.content.Context
           import android.content.Intent
+          import android.content.pm.ServiceInfo
           import android.graphics.Bitmap
           import android.graphics.PixelFormat
           import android.hardware.display.DisplayManager
@@ -348,19 +668,19 @@ jobs:
           import android.media.projection.MediaProjection
           import android.media.projection.MediaProjectionManager
           import android.os.Build
+          import android.os.Handler
           import android.os.IBinder
           import android.os.SystemClock
-          import android.app.Service
-          import android.content.pm.ServiceInfo
           import java.io.File
           import java.io.FileOutputStream
 
           class ScreenCaptureService : Service() {
 
               companion object {
-                  const val ACTION_FRAME = "com.dls.autobot.NEW_FRAME"
+                  const val ACTION_FRAME =
+                      "com.dls.autobot.NEW_FRAME"
+
                   private const val CHANNEL = "dls_capture"
-                  private const val NOTIFICATION_ID = 1001
               }
 
               private var projection: MediaProjection? = null
@@ -383,46 +703,54 @@ jobs:
 
                   createNotificationChannel()
 
-                  val notification = Notification.Builder(this, CHANNEL)
-                      .setContentTitle("DLS AutoBot")
-                      .setContentText("Captura de pantalla activa")
-                      .setSmallIcon(android.R.drawable.ic_menu_camera)
-                      .setOngoing(true)
-                      .build()
+                  val notification =
+                      Notification.Builder(this, CHANNEL)
+                          .setContentTitle("DLS AutoBot 3.0")
+                          .setContentText("Análisis visual activo")
+                          .setSmallIcon(
+                              android.R.drawable.ic_menu_camera
+                          )
+                          .setOngoing(true)
+                          .build()
 
                   if (Build.VERSION.SDK_INT >= 29) {
                       startForeground(
-                          NOTIFICATION_ID,
+                          1001,
                           notification,
                           ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                       )
                   } else {
-                      startForeground(NOTIFICATION_ID, notification)
+                      startForeground(1001, notification)
                   }
 
                   if (projection == null) {
                       val resultCode = intent?.getIntExtra(
-                          "resultCode", Activity.RESULT_CANCELED
+                          "resultCode",
+                          Activity.RESULT_CANCELED
                       ) ?: Activity.RESULT_CANCELED
 
                       val data: Intent? =
                           if (Build.VERSION.SDK_INT >= 33) {
                               intent?.getParcelableExtra(
-                                  "captureData", Intent::class.java
+                                  "captureData",
+                                  Intent::class.java
                               )
                           } else {
                               @Suppress("DEPRECATION")
                               intent?.getParcelableExtra("captureData")
                           }
 
-                      if (resultCode != Activity.RESULT_OK || data == null) {
+                      if (
+                          resultCode != Activity.RESULT_OK ||
+                          data == null
+                      ) {
                           stopSelf()
                           return START_NOT_STICKY
                       }
 
                       try {
                           startCapture(resultCode, data)
-                      } catch (e: Exception) {
+                      } catch (_: Exception) {
                           stopSelf()
                           return START_NOT_STICKY
                       }
@@ -439,9 +767,8 @@ jobs:
                       Context.MEDIA_PROJECTION_SERVICE
                   ) as MediaProjectionManager
 
-                  val mediaProjection = manager.getMediaProjection(
-                      resultCode, data
-                  )
+                  val mediaProjection =
+                      manager.getMediaProjection(resultCode, data)
 
                   projection = mediaProjection
 
@@ -451,10 +778,11 @@ jobs:
                               stopSelf()
                           }
                       },
-                      android.os.Handler(mainLooper)
+                      Handler(mainLooper)
                   )
 
                   val metrics = resources.displayMetrics
+
                   val width = metrics.widthPixels
                   val height = metrics.heightPixels
                   val density = metrics.densityDpi
@@ -466,61 +794,68 @@ jobs:
                       2
                   )
 
-                  reader?.setOnImageAvailableListener({ imageReader ->
-                      val now = SystemClock.elapsedRealtime()
+                  reader?.setOnImageAvailableListener(
+                      { imageReader ->
 
-                      if (now - lastFrame < 700) {
-                          val skipped = imageReader.acquireLatestImage()
-                          skipped?.close()
-                          return@setOnImageAvailableListener
-                      }
+                          val now = SystemClock.elapsedRealtime()
 
-                      lastFrame = now
+                          if (now - lastFrame < 1000) {
+                              imageReader.acquireLatestImage()?.close()
+                              return@setOnImageAvailableListener
+                          }
 
-                      val image = imageReader.acquireLatestImage()
-                          ?: return@setOnImageAvailableListener
+                          lastFrame = now
 
-                      try {
-                          val plane = image.planes[0]
-                          val buffer = plane.buffer
-                          val pixelStride = plane.pixelStride
-                          val rowStride = plane.rowStride
-                          val rowPadding =
-                              rowStride - pixelStride * image.width
+                          val image =
+                              imageReader.acquireLatestImage()
+                                  ?: return@setOnImageAvailableListener
 
-                          val bitmapWidth =
-                              image.width + rowPadding / pixelStride
+                          try {
+                              val plane = image.planes[0]
+                              val buffer = plane.buffer
+                              val pixelStride = plane.pixelStride
+                              val rowStride = plane.rowStride
 
-                          val fullBitmap = Bitmap.createBitmap(
-                              bitmapWidth,
-                              image.height,
-                              Bitmap.Config.ARGB_8888
-                          )
+                              val rowPadding =
+                                  rowStride -
+                                  pixelStride * image.width
 
-                          fullBitmap.copyPixelsFromBuffer(buffer)
+                              val bitmapWidth =
+                                  image.width +
+                                  rowPadding / pixelStride
 
-                          val bitmap = Bitmap.createBitmap(
-                              fullBitmap,
-                              0,
-                              0,
-                              image.width,
-                              image.height
-                          )
+                              val full = Bitmap.createBitmap(
+                                  bitmapWidth,
+                                  image.height,
+                                  Bitmap.Config.ARGB_8888
+                              )
 
-                          fullBitmap.recycle()
+                              full.copyPixelsFromBuffer(buffer)
 
-                          saveFrame(bitmap)
-                          bitmap.recycle()
+                              val bitmap = Bitmap.createBitmap(
+                                  full,
+                                  0,
+                                  0,
+                                  image.width,
+                                  image.height
+                              )
 
-                      } catch (_: Exception) {
-                      } finally {
-                          image.close()
-                      }
+                              full.recycle()
 
-                  }, android.os.Handler(mainLooper))
+                              saveFrame(bitmap)
+                              bitmap.recycle()
+
+                          } catch (_: Exception) {
+                          } finally {
+                              image.close()
+                          }
+
+                      },
+                      Handler(mainLooper)
+                  )
 
                   display = mediaProjection.createVirtualDisplay(
-                      "DLS-AutoBot-Capture",
+                      "DLS-AutoBot",
                       width,
                       height,
                       density,
@@ -554,12 +889,13 @@ jobs:
                   if (Build.VERSION.SDK_INT >= 26) {
                       val channel = NotificationChannel(
                           CHANNEL,
-                          "DLS AutoBot Capture",
+                          "DLS AutoBot",
                           NotificationManager.IMPORTANCE_LOW
                       )
 
-                      getSystemService(NotificationManager::class.java)
-                          .createNotificationChannel(channel)
+                      getSystemService(
+                          NotificationManager::class.java
+                      ).createNotificationChannel(channel)
                   }
               }
 
@@ -578,10 +914,10 @@ jobs:
           }
           EOF
 
-      - name: Preparar Gradle
+      - name: Configurar Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Crear Gradle Wrapper
+      - name: Crear Wrapper
         run: gradle wrapper --gradle-version 8.9
 
       - name: Compilar APK
@@ -590,5 +926,5 @@ jobs:
       - name: Publicar APK
         uses: actions/upload-artifact@v4
         with:
-          name: DLS-AutoBot-2.0
+          name: DLS-AutoBot-3.0
           path: app/build/outputs/apk/debug/*.apk
