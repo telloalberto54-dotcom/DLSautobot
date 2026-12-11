@@ -1,5 +1,5 @@
 
-name: DLS AutoBot - Android APK
+name: DLS AutoBot 2.0 - Screen Capture
 
 on:
   workflow_dispatch:
@@ -17,13 +17,14 @@ jobs:
       - name: Descargar proyecto
         uses: actions/checkout@v4
 
-      - name: Configurar Java 17
+      - name: Configurar Java
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Preparar estructura
+      - name: Crear proyecto Android
+        shell: bash
         run: |
           mkdir -p app/src/main/java/com/dls/autobot
 
@@ -74,8 +75,8 @@ jobs:
                   applicationId = "com.dls.autobot"
                   minSdk = 30
                   targetSdk = 35
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "2.0"
               }
 
               compileOptions {
@@ -103,10 +104,16 @@ jobs:
 
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+
               <application
                   android:theme="@android:style/Theme.Material.Light.NoActionBar"
                   android:label="DLS AutoBot"
                   android:allowBackup="false">
+
                   <activity
                       android:name=".MainActivity"
                       android:exported="true">
@@ -115,6 +122,11 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
                   </activity>
+
+                  <service
+                      android:name=".ScreenCaptureService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection"/>
               </application>
           </manifest>
           EOF
@@ -122,77 +134,454 @@ jobs:
           cat > app/src/main/java/com/dls/autobot/MainActivity.kt <<'EOF'
           package com.dls.autobot
 
+          import android.app.Activity
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.IntentFilter
+          import android.media.projection.MediaProjectionManager
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.os.Build
           import android.os.Bundle
           import androidx.activity.ComponentActivity
           import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.Image
           import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.verticalScroll
           import androidx.compose.material3.*
           import androidx.compose.runtime.*
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.asImageBitmap
+          import androidx.compose.ui.layout.ContentScale
           import androidx.compose.ui.unit.dp
 
           class MainActivity : ComponentActivity() {
-              override fun onCreate(savedInstanceState: Bundle?) {
-                  super.onCreate(savedInstanceState)
-                  setContent {
-                      MaterialTheme {
-                          BotScreen()
+
+              private var preview by mutableStateOf<Bitmap?>(null)
+              private var status by mutableStateOf("Sistema preparado")
+
+              private val captureLauncher =
+                  registerForActivityResult(
+                      ActivityResultContracts.StartActivityForResult()
+                  ) { result ->
+                      if (result.resultCode == Activity.RESULT_OK &&
+                          result.data != null) {
+
+                          val serviceIntent = Intent(
+                              this,
+                              ScreenCaptureService::class.java
+                          ).apply {
+                              putExtra("resultCode", result.resultCode)
+                              putExtra("captureData", result.data)
+                          }
+
+                          if (Build.VERSION.SDK_INT >= 26) {
+                              startForegroundService(serviceIntent)
+                          } else {
+                              startService(serviceIntent)
+                          }
+
+                          status = "Captura iniciada"
+                      } else {
+                          status = "Permiso de captura cancelado"
                       }
                   }
+
+              private val frameReceiver = object : BroadcastReceiver() {
+                  override fun onReceive(context: Context?, intent: Intent?) {
+                      val path = intent?.getStringExtra("framePath") ?: return
+                      val bitmap = BitmapFactory.decodeFile(path)
+
+                      if (bitmap != null) {
+                          preview = bitmap
+                          status = "Capturando pantalla correctamente"
+                      }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val filter = IntentFilter(ScreenCaptureService.ACTION_FRAME)
+
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      registerReceiver(
+                          frameReceiver,
+                          filter,
+                          Context.RECEIVER_NOT_EXPORTED
+                      )
+                  } else {
+                      @Suppress("DEPRECATION")
+                      registerReceiver(frameReceiver, filter)
+                  }
+
+                  setContent {
+                      MaterialTheme {
+                          BotScreen(
+                              status = status,
+                              preview = preview,
+                              onStart = { requestCapture() },
+                              onStop = { stopCapture() }
+                          )
+                      }
+                  }
+              }
+
+              private fun requestCapture() {
+                  val manager = getSystemService(
+                      MediaProjectionManager::class.java
+                  )
+                  captureLauncher.launch(
+                      manager.createScreenCaptureIntent()
+                  )
+              }
+
+              private fun stopCapture() {
+                  stopService(
+                      Intent(this, ScreenCaptureService::class.java)
+                  )
+                  status = "Captura detenida"
+                  preview = null
+              }
+
+              override fun onDestroy() {
+                  try {
+                      unregisterReceiver(frameReceiver)
+                  } catch (_: Exception) {
+                  }
+                  super.onDestroy()
               }
           }
 
           @Composable
-          fun BotScreen() {
-              var active by remember { mutableStateOf(false) }
+          fun BotScreen(
+              status: String,
+              preview: Bitmap?,
+              onStart: () -> Unit,
+              onStop: () -> Unit
+          ) {
+              Column(
+                  modifier = Modifier
+                      .fillMaxSize()
+                      .verticalScroll(rememberScrollState())
+                      .padding(20.dp),
+                  horizontalAlignment = Alignment.CenterHorizontally
+              ) {
+                  Text(
+                      "DLS AUTO BOT",
+                      style = MaterialTheme.typography.headlineLarge
+                  )
 
-              Surface(Modifier.fillMaxSize()) {
-                  Column(
-                      modifier = Modifier
-                          .fillMaxSize()
-                          .padding(24.dp),
-                      horizontalAlignment = Alignment.CenterHorizontally,
-                      verticalArrangement = Arrangement.Center
-                  ) {
-                      Text(
-                          "DLS AUTO BOT",
-                          style = MaterialTheme.typography.headlineLarge
-                      )
+                  Text("Versión 2.0")
 
-                      Spacer(Modifier.height(12.dp))
-                      Text("Dream League Soccer 2027")
-                      Spacer(Modifier.height(30.dp))
+                  Spacer(Modifier.height(20.dp))
 
-                      Text(
-                          if (active) "Sistema iniciado"
-                          else "Sistema detenido"
-                      )
+                  Text("ESTADO DEL SISTEMA")
 
-                      Spacer(Modifier.height(20.dp))
+                  Text(status)
 
-                      Button(onClick = { active = true }) {
-                          Text("INICIAR")
-                      }
+                  Spacer(Modifier.height(20.dp))
 
-                      Spacer(Modifier.height(12.dp))
-
-                      OutlinedButton(onClick = { active = false }) {
-                          Text("DETENER")
-                      }
-
-                      Spacer(Modifier.height(24.dp))
-                      Text("DLS AutoBot v1.0")
-                      Text("Samsung Galaxy A12")
+                  Button(onClick = onStart) {
+                      Text("INICIAR CAPTURA")
                   }
+
+                  Spacer(Modifier.height(10.dp))
+
+                  OutlinedButton(onClick = onStop) {
+                      Text("DETENER CAPTURA")
+                  }
+
+                  Spacer(Modifier.height(24.dp))
+
+                  Text("VISTA PREVIA DEL PARTIDO")
+
+                  Spacer(Modifier.height(12.dp))
+
+                  if (preview != null) {
+                      Image(
+                          bitmap = preview.asImageBitmap(),
+                          contentDescription = "Captura de pantalla",
+                          modifier = Modifier
+                              .fillMaxWidth()
+                              .height(350.dp),
+                          contentScale = ContentScale.Fit
+                      )
+                  } else {
+                      Surface(
+                          modifier = Modifier
+                              .fillMaxWidth()
+                              .height(220.dp),
+                          color = MaterialTheme.colorScheme.surfaceVariant
+                      ) {
+                          Box(
+                              contentAlignment = Alignment.Center
+                          ) {
+                              Text("Esperando captura...")
+                          }
+                      }
+                  }
+
+                  Spacer(Modifier.height(20.dp))
+
+                  Text("DLS AutoBot - Samsung Galaxy A12")
+                  Text("Reconocimiento visual: próxima etapa")
               }
           }
           EOF
 
-      - name: Configurar Gradle
+          cat > app/src/main/java/com/dls/autobot/ScreenCaptureService.kt <<'EOF'
+          package com.dls.autobot
+
+          import android.app.*
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.SystemClock
+          import android.app.Service
+          import android.content.pm.ServiceInfo
+          import java.io.File
+          import java.io.FileOutputStream
+
+          class ScreenCaptureService : Service() {
+
+              companion object {
+                  const val ACTION_FRAME = "com.dls.autobot.NEW_FRAME"
+                  private const val CHANNEL = "dls_capture"
+                  private const val NOTIFICATION_ID = 1001
+              }
+
+              private var projection: MediaProjection? = null
+              private var reader: ImageReader? = null
+              private var display: VirtualDisplay? = null
+              private var lastFrame = 0L
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(
+                  intent: Intent?,
+                  flags: Int,
+                  startId: Int
+              ): Int {
+
+                  if (intent?.action == "STOP") {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  createNotificationChannel()
+
+                  val notification = Notification.Builder(this, CHANNEL)
+                      .setContentTitle("DLS AutoBot")
+                      .setContentText("Captura de pantalla activa")
+                      .setSmallIcon(android.R.drawable.ic_menu_camera)
+                      .setOngoing(true)
+                      .build()
+
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(
+                          NOTIFICATION_ID,
+                          notification,
+                          ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                      )
+                  } else {
+                      startForeground(NOTIFICATION_ID, notification)
+                  }
+
+                  if (projection == null) {
+                      val resultCode = intent?.getIntExtra(
+                          "resultCode", Activity.RESULT_CANCELED
+                      ) ?: Activity.RESULT_CANCELED
+
+                      val data: Intent? =
+                          if (Build.VERSION.SDK_INT >= 33) {
+                              intent?.getParcelableExtra(
+                                  "captureData", Intent::class.java
+                              )
+                          } else {
+                              @Suppress("DEPRECATION")
+                              intent?.getParcelableExtra("captureData")
+                          }
+
+                      if (resultCode != Activity.RESULT_OK || data == null) {
+                          stopSelf()
+                          return START_NOT_STICKY
+                      }
+
+                      try {
+                          startCapture(resultCode, data)
+                      } catch (e: Exception) {
+                          stopSelf()
+                          return START_NOT_STICKY
+                      }
+                  }
+
+                  return START_NOT_STICKY
+              }
+
+              private fun startCapture(
+                  resultCode: Int,
+                  data: Intent
+              ) {
+                  val manager = getSystemService(
+                      Context.MEDIA_PROJECTION_SERVICE
+                  ) as MediaProjectionManager
+
+                  val mediaProjection = manager.getMediaProjection(
+                      resultCode, data
+                  )
+
+                  projection = mediaProjection
+
+                  mediaProjection.registerCallback(
+                      object : MediaProjection.Callback() {
+                          override fun onStop() {
+                              stopSelf()
+                          }
+                      },
+                      android.os.Handler(mainLooper)
+                  )
+
+                  val metrics = resources.displayMetrics
+                  val width = metrics.widthPixels
+                  val height = metrics.heightPixels
+                  val density = metrics.densityDpi
+
+                  reader = ImageReader.newInstance(
+                      width,
+                      height,
+                      PixelFormat.RGBA_8888,
+                      2
+                  )
+
+                  reader?.setOnImageAvailableListener({ imageReader ->
+                      val now = SystemClock.elapsedRealtime()
+
+                      if (now - lastFrame < 700) {
+                          val skipped = imageReader.acquireLatestImage()
+                          skipped?.close()
+                          return@setOnImageAvailableListener
+                      }
+
+                      lastFrame = now
+
+                      val image = imageReader.acquireLatestImage()
+                          ?: return@setOnImageAvailableListener
+
+                      try {
+                          val plane = image.planes[0]
+                          val buffer = plane.buffer
+                          val pixelStride = plane.pixelStride
+                          val rowStride = plane.rowStride
+                          val rowPadding =
+                              rowStride - pixelStride * image.width
+
+                          val bitmapWidth =
+                              image.width + rowPadding / pixelStride
+
+                          val fullBitmap = Bitmap.createBitmap(
+                              bitmapWidth,
+                              image.height,
+                              Bitmap.Config.ARGB_8888
+                          )
+
+                          fullBitmap.copyPixelsFromBuffer(buffer)
+
+                          val bitmap = Bitmap.createBitmap(
+                              fullBitmap,
+                              0,
+                              0,
+                              image.width,
+                              image.height
+                          )
+
+                          fullBitmap.recycle()
+
+                          saveFrame(bitmap)
+                          bitmap.recycle()
+
+                      } catch (_: Exception) {
+                      } finally {
+                          image.close()
+                      }
+
+                  }, android.os.Handler(mainLooper))
+
+                  display = mediaProjection.createVirtualDisplay(
+                      "DLS-AutoBot-Capture",
+                      width,
+                      height,
+                      density,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                      reader!!.surface,
+                      null,
+                      null
+                  )
+              }
+
+              private fun saveFrame(bitmap: Bitmap) {
+                  val file = File(cacheDir, "latest_frame.jpg")
+
+                  FileOutputStream(file).use { output ->
+                      bitmap.compress(
+                          Bitmap.CompressFormat.JPEG,
+                          65,
+                          output
+                      )
+                  }
+
+                  val update = Intent(ACTION_FRAME).apply {
+                      setPackage(packageName)
+                      putExtra("framePath", file.absolutePath)
+                  }
+
+                  sendBroadcast(update)
+              }
+
+              private fun createNotificationChannel() {
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      val channel = NotificationChannel(
+                          CHANNEL,
+                          "DLS AutoBot Capture",
+                          NotificationManager.IMPORTANCE_LOW
+                      )
+
+                      getSystemService(NotificationManager::class.java)
+                          .createNotificationChannel(channel)
+                  }
+              }
+
+              override fun onDestroy() {
+                  display?.release()
+                  reader?.close()
+                  projection?.stop()
+
+                  display = null
+                  reader = null
+                  projection = null
+
+                  stopForeground(STOP_FOREGROUND_REMOVE)
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+      - name: Preparar Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Generar Gradle Wrapper
+      - name: Crear Gradle Wrapper
         run: gradle wrapper --gradle-version 8.9
 
       - name: Compilar APK
@@ -201,5 +590,5 @@ jobs:
       - name: Publicar APK
         uses: actions/upload-artifact@v4
         with:
-          name: DLS-AutoBot-APK
+          name: DLS-AutoBot-2.0
           path: app/build/outputs/apk/debug/*.apk
